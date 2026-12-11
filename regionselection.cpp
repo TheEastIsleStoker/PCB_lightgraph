@@ -3,6 +3,7 @@
 #include <QPainter>
 #include <algorithm>
 #include <cmath>
+#include <new>
 
 namespace Regions {
 SelectionJob::SelectionJob(const Snapshot& before, const QSize& size, Operation op, QObject* parent)
@@ -11,6 +12,7 @@ SelectionJob::SelectionJob(const Snapshot& before, const QSize& size, Operation 
     connect(&m_timer, &QTimer::timeout, this, [this]() { step(); });
 }
 void SelectionJob::startGeometry(const QPainterPath& path) {
+    if (!m_size.isValid() || m_size.isEmpty()) { if (failed) failed(QStringLiteral("无效图片尺寸。")); deleteLater(); return; }
     m_mask = QImage(m_size, QImage::Format_Mono);
     if (m_mask.isNull()) { if (failed) failed(QStringLiteral("无法分配选区内存。")); deleteLater(); return; }
     m_mask.setColorTable({qRgb(0, 0, 0), qRgb(255, 255, 255)});
@@ -21,9 +23,35 @@ void SelectionJob::startGeometry(const QPainterPath& path) {
     m_timer.start(0);
 }
 void SelectionJob::startWand(const QImage& image, const QPoint& seed, int tolerance, bool global) {
-    m_wand = true; m_global = global; m_image = image.convertToFormat(QImage::Format_ARGB32);
+    const qint64 total = static_cast<qint64>(m_size.width()) * static_cast<qint64>(m_size.height());
+    if (image.isNull() || !m_size.isValid() || m_size.isEmpty() || total <= 0 || total > 200000000LL
+        || seed.x() < 0 || seed.y() < 0 || seed.x() >= m_size.width() || seed.y() >= m_size.height()) {
+        if (failed) failed(QStringLiteral("魔棒选区参数无效。"));
+        deleteLater();
+        return;
+    }
+    m_wand = true; m_global = global;
+    m_image = (image.format() == QImage::Format_ARGB32 || image.format() == QImage::Format_RGB32)
+        ? image
+        : image.convertToFormat(QImage::Format_ARGB32);
+    if (m_image.isNull() || m_image.size() != m_size) {
+        if (failed) failed(QStringLiteral("无法分配选区图像内存。"));
+        deleteLater();
+        return;
+    }
     m_seed = m_image.pixel(seed); m_limit = 3.0 * 255 * 255 * std::pow(qBound(0, tolerance, 100) / 100.0, 2);
-    m_flags = QByteArray(m_size.width() * m_size.height(), 0);
+    try {
+        m_flags = QByteArray(static_cast<int>(total), 0);
+    } catch (const std::bad_alloc&) {
+        if (failed) failed(QStringLiteral("无法分配魔棒选区内存。"));
+        deleteLater();
+        return;
+    }
+    if (m_flags.size() != static_cast<int>(total)) {
+        if (failed) failed(QStringLiteral("无法分配魔棒选区内存。"));
+        deleteLater();
+        return;
+    }
     m_stage = Search;
     if (!global) enqueue(seed.y() * m_size.width() + seed.x());
     m_timer.start(0);

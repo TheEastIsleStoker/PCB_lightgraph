@@ -3,6 +3,7 @@
 #include <QFont>
 #include <QSettings>
 #include <QScreen>
+#include <QImageReader>
 #if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
 #include "fluentuiappearance.h"
 #endif
@@ -14,6 +15,9 @@ int main(int argc, char *argv[])
     QCoreApplication::setApplicationName(QStringLiteral("PCB_lightgraph"));
 
 #if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+    // 放宽 Qt 6 默认 128MB 图像解码上限，避免高像素图片在缩放导入前被直接拒绝；
+    // 同时保留上限防止恶意超大解压炸弹耗尽内存。
+    QImageReader::setAllocationLimit(1024);
     // 高分屏缩放进位策略：保证 Fluent 风格在缩放屏上渲染锐利
     QGuiApplication::setHighDpiScaleFactorRoundingPolicy(Qt::HighDpiScaleFactorRoundingPolicy::PassThrough);
 #endif

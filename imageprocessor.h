@@ -19,6 +19,11 @@ public:
     ~ImageProcessor();
 
     /**
+     * @brief 主动释放基础层缓存（切换大图或内存受限时调用）
+     */
+    void clearCache();
+
+    /**
      * @brief 处理原始图像生成各层输出
      */
     void processImage(
@@ -202,4 +207,3 @@ private:
 };
 
 #endif // IMAGEPROCESSOR_H
-

@@ -26,6 +26,15 @@ ProgressiveRenderController::ProgressiveRenderController(QObject *parent)
             m_generation,
             false);
     });
+
+    // 离散修改（如连续点击 +/- 或手动输入）在短暂停顿后自动细化到完整分辨率。
+    m_discreteRefineTimer.setSingleShot(true);
+    connect(&m_discreteRefineTimer, &QTimer::timeout, this, [this]() {
+        if (!m_sourceSize.isValid() || m_sourceSize.isEmpty()) {
+            return;
+        }
+        sliderReleased(m_sourceSize);
+    });
 }
 
 void ProgressiveRenderController::sliderPressed(const QSize& sourceSize) {
@@ -73,8 +82,29 @@ void ProgressiveRenderController::sliderReleased(const QSize& sourceSize) {
     queueNextRefinement(generation, 0);
 }
 
+void ProgressiveRenderController::scheduleProgressiveUpdate(const QSize& sourceSize, int refineDelayMs) {
+    if (!sourceSize.isValid() || sourceSize.isEmpty()) {
+        invalidate();
+        return;
+    }
+
+    const QSize previewSize = ProgressiveRendering::interactivePreviewSize(sourceSize);
+    if (previewSize == sourceSize) {
+        // 小图无需降采样，直接输出权威全分辨率结果。
+        const quint64 generation = invalidate();
+        m_sourceSize = sourceSize;
+        emit renderRequested(sourceSize, generation, true);
+        return;
+    }
+
+    // 大图先节流渲染快速预览，停顿 refineDelayMs 后再渐进细化至全分辨率。
+    sliderValueChanged(sourceSize);
+    m_discreteRefineTimer.start(qMax(0, refineDelayMs));
+}
+
 quint64 ProgressiveRenderController::invalidate() {
     m_interactiveTimer.stop();
+    m_discreteRefineTimer.stop();
     m_interactivePending = false;
     ++m_generation;
     m_refinementGeneration = 0;

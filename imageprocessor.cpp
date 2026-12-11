@@ -6,21 +6,70 @@
 
 namespace {
 static QColor blendColor(const QColor& base, const QColor& top, int topWeight255) {
-    int baseWeight255 = 255 - topWeight255;
+    const int baseWeight255 = 255 - topWeight255;
     return QColor(
         (base.red() * baseWeight255 + top.red() * topWeight255) / 255,
         (base.green() * baseWeight255 + top.green() * topWeight255) / 255,
         (base.blue() * baseWeight255 + top.blue() * topWeight255) / 255);
 }
 
-static int colorSimilarityPercent(const QColor& a, const QColor& b) {
-    const int dr = a.red() - b.red();
-    const int dg = a.green() - b.green();
-    const int db = a.blue() - b.blue();
-    const double dist = std::sqrt(static_cast<double>(dr * dr + dg * dg + db * db));
-    const double maxDist = std::sqrt(3.0 * 255.0 * 255.0);
-    const double similarity = (1.0 - dist / maxDist) * 100.0;
-    return qBound(0, static_cast<int>(std::round(similarity)), 100);
+static inline int hueCircularDiff(int h1, int h2) {
+    const int diff = std::abs(h1 - h2);
+    return (diff > 180) ? (360 - diff) : diff;
+}
+
+static inline bool isMetalFast(
+    int r,
+    int g,
+    int b,
+    int finishMode, // 0: ENIG, 1: HASL, 2: OSP
+    int goldThresh,
+    int ospHue,
+    int saturationThresh = 50,
+    int valueThresh = 70) {
+
+    const int maxC = qMax(r, qMax(g, b));
+    if (finishMode == 1) {
+        // 喷锡：先用精确 RGB 亮度与消色差快速剪枝，边界像素复用 QColor HSV 确保阈值与 Qt 完全一致
+        if (maxC <= goldThresh) return false;
+        const int minC = qMin(r, qMin(g, b));
+        if (maxC == minC) return true;
+        const QColor col(r, g, b);
+        const bool isSilverHue = (col.saturation() < 40 || (col.hue() > 160 && col.hue() < 260));
+        return isSilverHue && (col.value() > goldThresh);
+    }
+
+    // 沉金 / OSP：精确 RGB 亮度与消色差快速剪枝，其余调用 QColor HSV 确保边界色相/饱和度完全一致
+    if (maxC <= valueThresh) return false;
+    const int minC = qMin(r, qMin(g, b));
+    const int delta = maxC - minC;
+    if (delta == 0) return false;
+    // 保守下界剪枝（确保不会漏掉任何满足 QColor::saturation() > saturationThresh 的像素）
+    if ((delta * 255 + maxC) <= saturationThresh * maxC) return false;
+
+    const QColor col(r, g, b);
+    if (col.saturation() <= saturationThresh || col.value() <= valueThresh) return false;
+    const int h = col.hue();
+    if (h < 0) return false;
+    const int targetHue = (finishMode == 2) ? ospHue : goldThresh;
+    return hueCircularDiff(h, targetHue) < 25;
+}
+
+// 预计算相似度阈值 [0..100] 对应的最大 RGB 欧氏距离平方，消除像素循环内的 sqrt
+static const int* similarityMaxDistSqTable() {
+    static int table[101];
+    static bool initialized = false;
+    if (!initialized) {
+        const double maxDist = std::sqrt(3.0 * 255.0 * 255.0);
+        table[0] = std::numeric_limits<int>::max();
+        for (int sim = 1; sim <= 100; ++sim) {
+            // round((1 - d/maxDist)*100) >= sim  <=>  (1 - d/maxDist)*100 >= sim - 0.5
+            const double limitDist = maxDist * (1.0 - (sim - 0.5) / 100.0);
+            table[sim] = (limitDist <= 0.0) ? 0 : static_cast<int>(std::floor(limitDist * limitDist));
+        }
+        initialized = true;
+    }
+    return table;
 }
 }
 
@@ -29,6 +78,16 @@ ImageProcessor::ImageProcessor() {
 }
 
 ImageProcessor::~ImageProcessor() {
+}
+
+void ImageProcessor::clearCache() {
+    m_cachedSourceKey = 0;
+    m_cachedRegionRevision = 0;
+    m_cachedCopper = QImage();
+    m_cachedMask = QImage();
+    m_cachedSilk = QImage();
+    m_cachedBottom = QImage();
+    m_cachedCompositeBase = QImage();
 }
 
 QColor ImageProcessor::getSolderMaskColor(const QString& colorName) {
@@ -48,7 +107,7 @@ QColor ImageProcessor::getSilkColor(const QString& maskColorName) {
     return Qt::white;
 }
 
-// 自定义色值默认值：沉金 / OSP(#F0AA93) / 喷锡 / 裸露基材 + 阻焊层五色（RGB 与旧硬编码一致）
+// 自定义色值默认值：沉金 / OSP(#F0AA93) / 喷锡 / 裸露基材 + 阻焊层七色
 QColor ImageProcessor::s_customEnig = QColor(240, 217, 140);
 QColor ImageProcessor::s_customOsp = QColor(240, 170, 147);
 QColor ImageProcessor::s_customHasl = QColor(200, 200, 215);
@@ -91,9 +150,6 @@ QColor ImageProcessor::getMetalRenderColor(const QString& finishType) {
 }
 
 QColor ImageProcessor::getBareSubstrateColor() {
-    // 原先的基材颜色: QColor(QStringLiteral("#A07D40"));
-    // 使用 HSL(60, 30%, 62%) 显示: QColor::fromHsl(60, 77, 158);
-    // 现在改为 rgb(153, 187, 119)
     return getCustomBareSubstrateColor();
 }
 
@@ -104,24 +160,9 @@ bool ImageProcessor::isMetal(
     int saturationThresh,
     int valueThresh) {
 
-    if (finishType.contains("喷锡")) {
-        // 喷锡：检查是否为银色系
-        bool isSilverHue = (col.saturation() < 40 || (col.hue() > 160 && col.hue() < 260));
-        return isSilverHue && (col.value() > goldThresh);
-    }
-
-    if (finishType.contains("OSP")) {
-        // OSP：色相接近自定义 OSP 色值（默认 #F0AA93，hue≈15°），逻辑与沉金一致
-        const int ospHue = getCustomOspColor().hue();
-        return (std::abs(col.hue() - ospHue) < 25 &&
-                col.saturation() > saturationThresh &&
-                col.value() > valueThresh);
-    }
-
-    // 沉金：检查色相是否接近金色
-    return (std::abs(col.hue() - goldThresh) < 25 &&
-            col.saturation() > saturationThresh &&
-            col.value() > valueThresh);
+    const int finishMode = finishType.contains("喷锡") ? 1 : (finishType.contains("OSP") ? 2 : 0);
+    const int ospHue = qMax(0, getCustomOspColor().hue());
+    return isMetalFast(col.red(), col.green(), col.blue(), finishMode, goldThresh, ospHue, saturationThresh, valueThresh);
 }
 
 bool ImageProcessor::isBaseCacheValid(
@@ -140,6 +181,7 @@ bool ImageProcessor::isBaseCacheValid(
     int bareSubstrateColorSimilarityPct) const {
 
     return !srcImage.isNull()
+        && !m_cachedCompositeBase.isNull()
         && srcImage.cacheKey() == m_cachedSourceKey
         && m_cachedMaskColor == getSolderMaskColor(maskColorName)
         && m_cachedMetalColor == getMetalRenderColor(finishType)
@@ -223,67 +265,115 @@ void ImageProcessor::buildBaseLayers(
     QImage& outCompositeBase,
     const Regions::RenderContext* regions) const {
 
-    int w = srcImage.width();
-    int h = srcImage.height();
+    const QImage srcRgb = (srcImage.format() == QImage::Format_RGB32 || srcImage.format() == QImage::Format_ARGB32)
+        ? srcImage
+        : srcImage.convertToFormat(QImage::Format_RGB32);
+    if (srcRgb.isNull() || srcRgb.width() <= 0 || srcRgb.height() <= 0) {
+        outCopper = QImage();
+        outMask = QImage();
+        outSilk = QImage();
+        outBottom = QImage();
+        outCompositeBase = QImage();
+        return;
+    }
 
-    QColor maskColor = getSolderMaskColor(maskColorName);
-    QColor silkColor = getSilkColor(maskColorName);
-    QColor metalRenderColor = getMetalRenderColor(finishType);
-    QColor bareSubstrateColor = getBareSubstrateColor();
+    const int w = srcRgb.width();
+    const int h = srcRgb.height();
+
+    const QColor maskColor = getSolderMaskColor(maskColorName);
+    const QColor silkColor = getSilkColor(maskColorName);
+    const QColor metalRenderColor = getMetalRenderColor(finishType);
+    const QColor bareSubstrateColor = getBareSubstrateColor();
 
     const int grayMinPct = qBound(0, qMin(bareSubstrateGrayMinPct, bareSubstrateGrayMaxPct), 100);
     const int grayMaxPct = qBound(0, qMax(bareSubstrateGrayMinPct, bareSubstrateGrayMaxPct), 100);
     const int similarityThreshold = qBound(0, bareSubstrateColorSimilarityPct, 100);
+    const int effectiveCopperThresh = qBound(0, copperUnderMaskThresh, 254);
 
-    // Allow copper-under-mask threshold to vary across the full slider range (0..254).
-    // Previous code clamped this to transThresh+1 which made increases past that point have no effect.
-    int effectiveCopperThresh = qBound(0, copperUnderMaskThresh, 254);
-
-    outCopper = QImage(w, h, QImage::Format_RGB32);
-    outMask = QImage(w, h, QImage::Format_RGB32);
-    outSilk = QImage(w, h, QImage::Format_RGB32);
-    outBottom = QImage(w, h, QImage::Format_RGB32);
+    // 四个二值生产层改用 8-bit 灰度图（1 B/px），内存占用较 RGB32 降低 75%
+    outCopper = QImage(w, h, QImage::Format_Grayscale8);
+    outMask = QImage(w, h, QImage::Format_Grayscale8);
+    outSilk = QImage(w, h, QImage::Format_Grayscale8);
+    outBottom = QImage(w, h, QImage::Format_Grayscale8);
     outCompositeBase = QImage(w, h, QImage::Format_RGB32);
+    if (outCopper.isNull() || outMask.isNull() || outSilk.isNull()
+        || outBottom.isNull() || outCompositeBase.isNull()) {
+        qWarning() << "ImageProcessor::buildBaseLayers failed to allocate output buffers for" << w << "x" << h;
+        outCopper = QImage();
+        outMask = QImage();
+        outSilk = QImage();
+        outBottom = QImage();
+        outCompositeBase = QImage();
+        return;
+    }
+
+    // 预计算全部常量色值与查表，避免在千万像素循环内构造 QColor 或调用浮点函数
+    const int finishMode = finishType.contains("喷锡") ? 1 : (finishType.contains("OSP") ? 2 : 0);
+    const int ospHue = qMax(0, getCustomOspColor().hue());
+    const int bareR = bareSubstrateColor.red();
+    const int bareG = bareSubstrateColor.green();
+    const int bareB = bareSubstrateColor.blue();
+    const int* simTable = similarityMaxDistSqTable();
+
+    const QColor baseCol(40, 35, 25);
+    const QRgb baseRgb = baseCol.rgb();
+    const QRgb metalRgb = metalRenderColor.rgb();
+    const QRgb bareRgb = bareSubstrateColor.rgb();
+    const QRgb silkRgb = silkColor.rgb();
+    const QRgb maskNoCopperRgb = isWhiteMask
+        ? blendColor(baseCol, maskColor, 250).rgb()
+        : blendColor(baseCol, maskColor, 205).rgb();
+    const QRgb maskWithCopperRgb = isWhiteMask
+        ? blendColor(baseCol, blendColor(maskColor, QColor(200, 200, 210), 60), 250).rgb()
+        : blendColor(baseCol, maskColor.lighter(135), 170).rgb();
+
+    const qint64 expectedPixels = static_cast<qint64>(w) * static_cast<qint64>(h);
+    const quint32* ownerData = (regions && static_cast<qint64>(regions->owners.size()) >= expectedPixels)
+        ? regions->owners.constData()
+        : nullptr;
 
     for (int y = 0; y < h; ++y) {
-        QRgb *lineCopper = (QRgb *)outCopper.scanLine(y);
-        QRgb *lineMask = (QRgb *)outMask.scanLine(y);
-        QRgb *lineSilk = (QRgb *)outSilk.scanLine(y);
-        QRgb *lineBottom = (QRgb *)outBottom.scanLine(y);
-        QRgb *lineComp = (QRgb *)outCompositeBase.scanLine(y);
-        const QRgb *lineSrc = (const QRgb *)srcImage.constScanLine(y);
+        uchar* lineCopper = outCopper.scanLine(y);
+        uchar* lineMask = outMask.scanLine(y);
+        uchar* lineSilk = outSilk.scanLine(y);
+        uchar* lineBottom = outBottom.scanLine(y);
+        QRgb* lineComp = reinterpret_cast<QRgb*>(outCompositeBase.scanLine(y));
+        const QRgb* lineSrc = reinterpret_cast<const QRgb*>(srcRgb.constScanLine(y));
+        const quint32* ownerRow = ownerData ? (ownerData + static_cast<qint64>(y) * w) : nullptr;
 
-        quint32 previousOwner = std::numeric_limits<quint32>::max();
+        bool hasPreviousOwner = false;
+        quint32 previousOwner = 0;
         const Regions::Parameters* local = nullptr;
+
         for (int x = 0; x < w; ++x) {
-            if (regions) {
-                const quint32 owner = regions->owners[y * w + x];
-                if (owner != previousOwner) {
+            if (ownerRow) {
+                const quint32 owner = ownerRow[x];
+                if (!hasPreviousOwner || owner != previousOwner) {
+                    hasPreviousOwner = true;
                     previousOwner = owner;
                     auto it = regions->parameters.constFind(owner);
-                    local = it == regions->parameters.constEnd() ? nullptr : &it.value();
+                    local = (it == regions->parameters.constEnd()) ? nullptr : &it.value();
                 }
             }
+
             const int pixelGold = local ? (*local)[Regions::Gold] : goldThresh;
             const int pixelSilk = local ? (*local)[Regions::Silk] : silkThresh;
             const int pixelTrans = local ? (*local)[Regions::Trans] : transThresh;
             const int pixelCopper = local ? qBound(0, (*local)[Regions::Copper], 254) : effectiveCopperThresh;
             const int pixelBareMin = local ? qMin((*local)[Regions::BareMin], (*local)[Regions::BareMax]) : grayMinPct;
             const int pixelBareMax = local ? qMax((*local)[Regions::BareMin], (*local)[Regions::BareMax]) : grayMaxPct;
-            const int pixelSimilarity = local ? (*local)[Regions::BareSimilarity] : similarityThreshold;
-            QColor col(lineSrc[x]);
-            int gray = qGray(lineSrc[x]);
-            int grayPct = qRound(gray * 100.0 / 255.0);
+            const int pixelSimilarity = local ? qBound(0, (*local)[Regions::BareSimilarity], 100) : similarityThreshold;
 
-            bool isMetalPixel = isMetal(col, finishType, pixelGold);
-            // 丝印判定：深色阻焊 = 源图亮像素（白墨印深色板）；
-            // 白色阻焊 = 源图暗像素（黑墨印白板）——色彩逻辑与其他阻焊相反，
-            // 保证输出明暗与源图一致（该白的地方白、该黑的地方黑）。
-            bool silk = !isMetalPixel && (isWhiteMask
+            const QRgb px = lineSrc[x];
+            const int r = qRed(px);
+            const int g = qGreen(px);
+            const int b = qBlue(px);
+            const int gray = qGray(r, g, b);
+
+            const bool isMetalPixel = isMetalFast(r, g, b, finishMode, pixelGold, ospHue);
+            const bool silk = !isMetalPixel && (isWhiteMask
                 ? (gray < (255 - pixelSilk))
                 : (gray > pixelSilk));
-            // 敷铜判定：深色阻焊 = 灰度较亮处；白色阻焊相反 = 灰度较深处
-            // （还没到黑色丝印的那一段），有铜的白油显浅灰、无铜的白油显白。
             bool copperUnderMask = !isMetalPixel && !silk && (isWhiteMask
                 ? (gray < pixelCopper)
                 : (gray > pixelCopper));
@@ -291,57 +381,40 @@ void ImageProcessor::buildBaseLayers(
 
             if (enableBareSubstrate && !isMetalPixel) {
                 if (bareSubstrateUseGrayBinding) {
+                    const int grayPct = (gray * 100 + 127) / 255;
                     bareSubstratePixel = (grayPct >= pixelBareMin && grayPct <= pixelBareMax);
                 } else {
-                    bareSubstratePixel = (colorSimilarityPercent(col, bareSubstrateColor) >= pixelSimilarity);
+                    const int dr = r - bareR;
+                    const int dg = g - bareG;
+                    const int db = b - bareB;
+                    bareSubstratePixel = ((dr * dr + dg * dg + db * db) <= simTable[pixelSimilarity]);
                 }
             }
 
-            // 如果该像素被判定为裸露基材，则该处不应被视为敷铜（阻断铜层输出）
             if (bareSubstratePixel) {
                 copperUnderMask = false;
             }
 
-            // 裸露基材同时作用于丝印层剔除和阻焊开窗：启用裸露基材时，相应位置应当被视为阻焊开窗（即不覆盖阻焊）。
-            bool bottomOpen = (gray > pixelTrans);
-            bool maskOpen = isMetalPixel || (silk && !isWhiteMask) || bareSubstratePixel;
+            const bool bottomOpen = (gray > pixelTrans);
+            const bool maskOpen = isMetalPixel || (silk && !isWhiteMask) || bareSubstratePixel;
 
-            lineCopper[x] = (isMetalPixel || copperUnderMask) ? 0xFFFFFFFF : 0xFF000000;
-            lineMask[x] = maskOpen ? 0xFFFFFFFF : 0xFF000000;
-            lineSilk[x] = (silk && !bareSubstratePixel) ? 0xFFFFFFFF : 0xFF000000;
-            lineBottom[x] = bottomOpen ? 0xFFFFFFFF : 0xFF000000;
+            lineCopper[x] = (isMetalPixel || copperUnderMask) ? 255 : 0;
+            lineMask[x] = maskOpen ? 255 : 0;
+            lineSilk[x] = (silk && !bareSubstratePixel) ? 255 : 0;
+            lineBottom[x] = bottomOpen ? 255 : 0;
 
-            QColor pixelRes(40, 35, 25);
-
+            QRgb pixelRes = baseRgb;
             if (isMetalPixel) {
-                pixelRes = metalRenderColor;
+                pixelRes = metalRgb;
             } else if (bareSubstratePixel) {
-                pixelRes = bareSubstrateColor;
-            } else {
-                if (!maskOpen) {
-                    if (isWhiteMask) {
-                        // 白色阻焊特例：无铜（白油盖基材）显白、有铜（白油盖铜）显浅灰，
-                        // 与深色阻焊相反——深色靠敷铜 lighter() 提亮，白色靠敷铜向金属色
-                        // 靠拢压灰（介于纯白与喷锡之间、更接近纯白）。
-                        // 注意：不能用 metalRenderColor 混色——沉金时金属色是金色，
-                        // 会让浅灰发黄；这里固定用中性金属灰，不受表面处理影响。
-                        // 混色权重整体提高（250 vs 205），避免深棕底色把白色压成灰白。
-                        QColor appliedMask = copperUnderMask
-                            ? blendColor(maskColor, QColor(200, 200, 210), 60)   // 敷铜：固定中性浅灰
-                            : maskColor;                                          // 无敷铜：白色
-                        pixelRes = blendColor(pixelRes, appliedMask, 250);
-                    } else {
-                        QColor appliedMask = copperUnderMask ? maskColor.lighter(135) : maskColor;
-                        pixelRes = blendColor(pixelRes, appliedMask, copperUnderMask ? 170 : 205);
-                    }
-                }
-
-                if (silk) {
-                    pixelRes = silkColor;
-                }
+                pixelRes = bareRgb;
+            } else if (silk) {
+                pixelRes = silkRgb;
+            } else if (!maskOpen) {
+                pixelRes = copperUnderMask ? maskWithCopperRgb : maskNoCopperRgb;
             }
 
-            lineComp[x] = pixelRes.rgb();
+            lineComp[x] = pixelRes;
         }
     }
 }
@@ -356,47 +429,62 @@ void ImageProcessor::renderLEDOverlay(
         return;
     }
 
-    int w = composite.width();
-    int h = composite.height();
+    const int w = composite.width();
+    const int h = composite.height();
+    if (bottomMask.width() != w || bottomMask.height() != h) {
+        return;
+    }
+
+    const bool bottomGray8 = (bottomMask.format() == QImage::Format_Grayscale8);
+    const float invRad = 1.0f / static_cast<float>(ledRadVal);
 
     for (int y = 0; y < h; ++y) {
-        QRgb *lineComp = (QRgb *)composite.scanLine(y);
-        const QRgb *lineBottom = (const QRgb *)bottomMask.constScanLine(y);
+        QRgb* lineComp = reinterpret_cast<QRgb*>(composite.scanLine(y));
+        const uchar* lineBottomGray = bottomGray8 ? bottomMask.constScanLine(y) : nullptr;
+        const QRgb* lineBottomRgb = bottomGray8 ? nullptr : reinterpret_cast<const QRgb*>(bottomMask.constScanLine(y));
 
         for (int x = 0; x < w; ++x) {
-            if (qGray(lineBottom[x]) < 128) {
+            const int bottomVal = bottomGray8 ? static_cast<int>(lineBottomGray[x]) : qGray(lineBottomRgb[x]);
+            if (bottomVal < 128) {
                 continue;
             }
 
             int rAcc = 0, gAcc = 0, bAcc = 0;
 
             for (const auto& s : ledStrips) {
-                if (std::abs(x - s.end.x()) > ledRadVal && std::abs(x - s.start.x()) > ledRadVal)
-                    continue;
+                const int minX = qMin(s.start.x(), s.end.x()) - ledRadVal;
+                const int maxX = qMax(s.start.x(), s.end.x()) + ledRadVal;
+                const int minY = qMin(s.start.y(), s.end.y()) - ledRadVal;
+                const int maxY = qMax(s.start.y(), s.end.y()) + ledRadVal;
+                if (x < minX || x > maxX || y < minY || y > maxY) continue;
 
-                float d = 0;
-                float l2 = std::pow(s.start.x() - s.end.x(), 2) + std::pow(s.start.y() - s.end.y(), 2);
-                if (l2 == 0.0) {
-                    d = std::sqrt(std::pow(x - s.end.x(), 2) + std::pow(y - s.end.y(), 2));
+                const float sx = static_cast<float>(s.end.x() - s.start.x());
+                const float sy = static_cast<float>(s.end.y() - s.start.y());
+                const float l2 = sx * sx + sy * sy;
+                float d = 0.0f;
+                if (l2 == 0.0f) {
+                    const float dx = static_cast<float>(x - s.end.x());
+                    const float dy = static_cast<float>(y - s.end.y());
+                    d = std::sqrt(dx * dx + dy * dy);
                 } else {
-                    float t = std::max(0.0f, std::min(1.0f,
-                        (float)((x - s.start.x()) * (s.end.x() - s.start.x()) +
-                               (y - s.start.y()) * (s.end.y() - s.start.y())) / l2));
-                    QPoint proj(s.start.x() + t * (s.end.x() - s.start.x()),
-                                s.start.y() + t * (s.end.y() - s.start.y()));
-                    d = std::sqrt(std::pow(x - proj.x(), 2) + std::pow(y - proj.y(), 2));
+                    const float px = static_cast<float>(x - s.start.x());
+                    const float py = static_cast<float>(y - s.start.y());
+                    const float t = qBound(0.0f, (px * sx + py * sy) / l2, 1.0f);
+                    const float dx = px - t * sx;
+                    const float dy = py - t * sy;
+                    d = std::sqrt(dx * dx + dy * dy);
                 }
 
                 if (d < ledRadVal) {
-                    float factor = std::pow(1.0f - (d / ledRadVal), 1.8f);
-                    rAcc += s.color.red() * factor;
-                    gAcc += s.color.green() * factor;
-                    bAcc += s.color.blue() * factor;
+                    const float factor = std::pow(1.0f - (d * invRad), 1.8f);
+                    rAcc += static_cast<int>(s.color.red() * factor);
+                    gAcc += static_cast<int>(s.color.green() * factor);
+                    bAcc += static_cast<int>(s.color.blue() * factor);
                 }
             }
 
             if (rAcc + gAcc + bAcc > 10) {
-                lineComp[x] = QColor(qMin(255, rAcc), qMin(255, gAcc), qMin(255, bAcc)).rgb();
+                lineComp[x] = qRgb(qMin(255, rAcc), qMin(255, gAcc), qMin(255, bAcc));
             }
         }
     }
@@ -437,6 +525,8 @@ void ImageProcessor::processImage(
     const quint64 regionRevision = regions ? regions->revision : 0;
     if (m_cachedRegionRevision != regionRevision || !isBaseCacheValid(srcImage, goldThresh, silkThresh, transThresh, copperUnderMaskThresh, maskColorName, finishType, isWhiteMask,
                           enableBareSubstrate, bareSubstrateUseGrayBinding, bareSubstrateGrayMinPct, bareSubstrateGrayMaxPct, bareSubstrateColorSimilarityPct)) {
+        // 缓存未命中时先释放旧缓存，避免新旧两份高像素层同时驻留内存
+        clearCache();
         buildBaseLayers(
             srcImage,
             goldThresh,
@@ -457,6 +547,10 @@ void ImageProcessor::processImage(
             outBottom,
             outComposite,
             regions);
+
+        if (outComposite.isNull()) {
+            return;
+        }
 
         m_cachedRegionRevision = regionRevision;
         storeBaseCache(

@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <new>
 
 namespace Regions {
 int maximum(int p) { return p == Gold ? 359 : (p >= BareMin && p <= BareSimilarity ? 100 : 255); }
@@ -90,20 +91,50 @@ const QVector<quint32>& Model::owners(const QSize& target) {
     if (target == size && !m_originalOwners.isEmpty()) return m_originalOwners;
     if (target == m_previewSize && !m_previewOwners.isEmpty()) return m_previewOwners;
     if (m_originalOwners.isEmpty() && size.isValid() && !size.isEmpty()) {
-        m_originalOwners.fill(0, size.width() * size.height());
-        for (const Region& r : items) for (const Span& s : r.spans)
-            std::fill(m_originalOwners.begin() + s.y * size.width() + s.begin, m_originalOwners.begin() + s.y * size.width() + s.end, r.id);
+        const qint64 origPixels = static_cast<qint64>(size.width()) * static_cast<qint64>(size.height());
+        if (origPixels > 0 && origPixels <= 200000000LL) {
+            try {
+                m_originalOwners.fill(0, static_cast<int>(origPixels));
+                const int w = size.width();
+                const int h = size.height();
+                for (const Region& r : items) {
+                    for (const Span& s : r.spans) {
+                        if (s.y < 0 || s.y >= h) continue;
+                        const int begin = qBound(0, s.begin, w);
+                        const int end = qBound(begin, s.end, w);
+                        const qint64 rowOff = static_cast<qint64>(s.y) * w;
+                        std::fill(m_originalOwners.begin() + rowOff + begin, m_originalOwners.begin() + rowOff + end, r.id);
+                    }
+                }
+            } catch (const std::bad_alloc&) {
+                m_originalOwners.clear();
+            }
+        }
     }
     if (target == size) { m_previewOwners.clear(); m_previewSize = QSize(); return m_originalOwners; }
     m_previewSize = target;
-    m_previewOwners.fill(0, target.width() * target.height());
-    if (size.isEmpty() || target.isEmpty()) return m_previewOwners;
-    for (int y = 0; y < target.height(); ++y) {
-        const int sy = qMin(size.height() - 1, int((y + 0.5) * size.height() / target.height()));
-        for (int x = 0; x < target.width(); ++x) {
-            const int sx = qMin(size.width() - 1, int((x + 0.5) * size.width() / target.width()));
-            m_previewOwners[y * target.width() + x] = m_originalOwners[sy * size.width() + sx];
+    m_previewOwners.clear();
+    if (size.isEmpty() || target.isEmpty() || m_originalOwners.isEmpty()) return m_previewOwners;
+    const qint64 targetPixels = static_cast<qint64>(target.width()) * static_cast<qint64>(target.height());
+    if (targetPixels <= 0 || targetPixels > 200000000LL) return m_previewOwners;
+    try {
+        m_previewOwners.fill(0, static_cast<int>(targetPixels));
+        const quint32* src = m_originalOwners.constData();
+        quint32* dst = m_previewOwners.data();
+        const int sw = size.width(), sh = size.height();
+        const int tw = target.width(), th = target.height();
+        for (int y = 0; y < th; ++y) {
+            const int sy = qMin(sh - 1, int((y + 0.5) * sh / th));
+            const quint32* srcRow = src + static_cast<qint64>(sy) * sw;
+            quint32* dstRow = dst + static_cast<qint64>(y) * tw;
+            for (int x = 0; x < tw; ++x) {
+                const int sx = qMin(sw - 1, int((x + 0.5) * sw / tw));
+                dstRow[x] = srcRow[sx];
+            }
         }
+    } catch (const std::bad_alloc&) {
+        m_previewOwners.clear();
+        m_previewSize = QSize();
     }
     return m_previewOwners;
 }

@@ -7,6 +7,7 @@
 #include <QVector>
 #include <algorithm>
 #include <numeric>
+#include <new>
 #include <QImage>
 #include <QPainter>
 #include <QPen>
@@ -15,183 +16,314 @@
 EdgeSharpener::EdgeSharpener() {}
 EdgeSharpener::~EdgeSharpener() {}
 
-QImage EdgeSharpener::acquireWorkingImage(
+void EdgeSharpener::clearCache() {
+    m_cachedSourceKey = 0;
+    m_cachedW = 0;
+    m_cachedH = 0;
+    m_cachedKernelSize = 0;
+    m_cachedSigma = 0.0;
+    m_gray.clear();
+    m_gray.squeeze();
+    m_edgeStrength.clear();
+    m_edgeStrength.squeeze();
+    m_integral.clear();
+    m_integral.squeeze();
+    m_cannyNms.clear();
+    m_cannyNms.squeeze();
+    m_laplacianCacheReady = false;
+    m_integralCacheReady = false;
+    m_cannyCacheReady = false;
+}
+
+bool EdgeSharpener::ensureGrayCache(
     const QImage& srcImage,
     bool enablePreFilter,
     int gaussianKernelSize,
     double gaussianSigma) {
 
-    // 只有源图或预滤波参数变化时才重新高斯滤波并更新工作图缓存；
-    // 拖动边缘阈值等操作时参数不变的帧直接复用 m_workImage，
-    // 让 buildCacheIfNeeded 看到的 cacheKey 保持稳定，避免每帧重建灰度/积分图。
+    if (srcImage.isNull() || srcImage.width() <= 0 || srcImage.height() <= 0) {
+        clearCache();
+        return false;
+    }
+
+    const quint64 key = static_cast<quint64>(srcImage.cacheKey());
+    const int w = srcImage.width();
+    const int h = srcImage.height();
     const bool configChanged =
-        srcImage.cacheKey()  != m_cachedWorkSourceKey
-        || srcImage.width()  != m_cachedWorkW
-        || srcImage.height() != m_cachedWorkH
-        || enablePreFilter     != m_cachedWorkPrefilterEnabled
-        || gaussianKernelSize  != m_cachedWorkKernelSize
-        || std::abs(gaussianSigma - m_cachedWorkSigma) > 1e-6;
-    if (!configChanged && !m_workImage.isNull()) {
-        return m_workImage;
+        key != m_cachedSourceKey
+        || w != m_cachedW
+        || h != m_cachedH
+        || enablePreFilter != m_cachedPrefilterEnabled
+        || (enablePreFilter && (gaussianKernelSize != m_cachedKernelSize || std::abs(gaussianSigma - m_cachedSigma) > 1e-6));
+
+    if (!configChanged && !m_gray.isEmpty()) {
+        return true;
     }
 
-    // 记录当前配置并重新生成工作图（启用预滤波则先高斯降噪，否则直接用源图）。
-    m_cachedWorkSourceKey = srcImage.cacheKey();
-    m_cachedWorkW = srcImage.width();
-    m_cachedWorkH = srcImage.height();
-    m_cachedWorkPrefilterEnabled = enablePreFilter;
-    m_cachedWorkKernelSize = gaussianKernelSize;
-    m_cachedWorkSigma = gaussianSigma;
-    m_workImage = enablePreFilter
-        ? applyGaussianBlur(srcImage, gaussianKernelSize, gaussianSigma)
-        : srcImage;
-    return m_workImage;
-}
+    // 释放旧派生缓存，降低重建期间的内存峰值
+    clearCache();
 
-void EdgeSharpener::buildCacheIfNeeded(const QImage& srcImage) {
-    if (srcImage.isNull()) return;
-    quint64 key = srcImage.cacheKey();
-    if (m_cachedImageKey == key && m_cachedW == srcImage.width() && m_cachedH == srcImage.height()) return;
-    m_cachedImageKey = key;
-    m_cachedW = srcImage.width();
-    m_cachedH = srcImage.height();
-    int w = m_cachedW; int h = m_cachedH;
-    m_gray = QVector<int>(w*h, 0);
-    m_edgeStrength = QVector<int>(w*h, 0);
-    m_integral = QVector<quint64>((w+1)*(h+1), 0ULL);
-    m_sobelMagnitude.clear();
-    m_sobelDirection.clear();
-    m_cannyNms.clear();
-    m_cannyCacheReady = false;
-    for (int y=0;y<h;++y) for (int x=0;x<w;++x) m_gray[y*w + x] = qGray(srcImage.pixel(x,y));
-    for (int y=1;y<h-1;++y) for (int x=1;x<w-1;++x) {
-        int center = m_gray[y*w + x];
-        int val = std::abs(4*center - m_gray[y*w + (x-1)] - m_gray[y*w + (x+1)] - m_gray[(y-1)*w + x] - m_gray[(y+1)*w + x]);
-        m_edgeStrength[y*w + x] = val;
+    const qint64 totalPixels = static_cast<qint64>(w) * static_cast<qint64>(h);
+    if (totalPixels <= 0 || totalPixels > 200000000LL) {
+        return false;
     }
-    int iw = w+1;
-    for (int j=0;j<=h;++j) for (int i=0;i<=w;++i) {
-        if (i==0 || j==0) m_integral[j*iw + i] = 0;
-        else {
-            quint64 above = m_integral[(j-1)*iw + i];
-            quint64 left = m_integral[j*iw + (i-1)];
-            quint64 diag = m_integral[(j-1)*iw + (i-1)];
-            m_integral[j*iw + i] = above + left - diag + (quint64)m_gray[(j-1)*w + (i-1)];
+
+    try {
+        if (enablePreFilter) {
+            if (!applyGaussianBlurGray(srcImage, gaussianKernelSize, gaussianSigma, m_gray)) {
+                clearCache();
+                return false;
+            }
+        } else {
+            const QImage src = (srcImage.format() == QImage::Format_RGB32
+                                || srcImage.format() == QImage::Format_ARGB32
+                                || srcImage.format() == QImage::Format_Grayscale8)
+                ? srcImage
+                : srcImage.convertToFormat(QImage::Format_RGB32);
+            if (src.isNull()) return false;
+
+            m_gray.resize(static_cast<int>(totalPixels));
+            quint8* grayData = m_gray.data();
+            if (src.format() == QImage::Format_Grayscale8) {
+                for (int y = 0; y < h; ++y) {
+                    const uchar* row = src.constScanLine(y);
+                    std::copy(row, row + w, grayData + static_cast<qint64>(y) * w);
+                }
+            } else {
+                for (int y = 0; y < h; ++y) {
+                    const QRgb* row = reinterpret_cast<const QRgb*>(src.constScanLine(y));
+                    quint8* out = grayData + static_cast<qint64>(y) * w;
+                    for (int x = 0; x < w; ++x) {
+                        out[x] = static_cast<quint8>(qGray(row[x]));
+                    }
+                }
+            }
         }
+    } catch (const std::bad_alloc&) {
+        clearCache();
+        return false;
     }
+
+    m_cachedSourceKey = key;
+    m_cachedW = w;
+    m_cachedH = h;
+    m_cachedPrefilterEnabled = enablePreFilter;
+    m_cachedKernelSize = gaussianKernelSize;
+    m_cachedSigma = gaussianSigma;
+    return true;
 }
 
-void EdgeSharpener::buildCannyCacheIfNeeded() {
-    if (m_cachedW <= 2 || m_cachedH <= 2) return;
-    if (m_cannyCacheReady) return;
+bool EdgeSharpener::buildLaplacianCacheIfNeeded() {
+    if (m_laplacianCacheReady) return true;
+    if (m_cachedW <= 0 || m_cachedH <= 0 || m_gray.isEmpty()) return false;
 
     const int w = m_cachedW;
     const int h = m_cachedH;
-    m_sobelMagnitude = QVector<int>(w * h, 0);
-    m_sobelDirection = QVector<uchar>(w * h, 0);
-    m_cannyNms = QVector<int>(w * h, 0);
+    try {
+        m_edgeStrength = QVector<quint16>(w * h, 0);
+    } catch (const std::bad_alloc&) {
+        m_edgeStrength.clear();
+        return false;
+    }
 
+    const quint8* gray = m_gray.constData();
+    quint16* edge = m_edgeStrength.data();
     for (int y = 1; y < h - 1; ++y) {
+        const int row = y * w;
+        const int up = (y - 1) * w;
+        const int down = (y + 1) * w;
         for (int x = 1; x < w - 1; ++x) {
-            const int idx = y * w + x;
-            const int a = m_gray[(y - 1) * w + (x - 1)];
-            const int b = m_gray[(y - 1) * w + x];
-            const int c = m_gray[(y - 1) * w + (x + 1)];
-            const int d = m_gray[y * w + (x - 1)];
-            const int f = m_gray[y * w + (x + 1)];
-            const int g = m_gray[(y + 1) * w + (x - 1)];
-            const int hVal = m_gray[(y + 1) * w + x];
-            const int i = m_gray[(y + 1) * w + (x + 1)];
-
-            const int gx = -a + c - 2 * d + 2 * f - g + i;
-            const int gy = a + 2 * b + c - g - 2 * hVal - i;
-            const int mag = static_cast<int>(std::sqrt(static_cast<double>(gx * gx + gy * gy)));
-            m_sobelMagnitude[idx] = mag;
-
-            const double kRadToDeg = 57.29577951308232;
-            double angle = std::atan2(static_cast<double>(gy), static_cast<double>(gx)) * kRadToDeg;
-            if (angle < 0.0) angle += 180.0;
-            uchar dir = 0;
-            if ((angle >= 0.0 && angle < 22.5) || angle >= 157.5) dir = 0;
-            else if (angle < 67.5) dir = 45;
-            else if (angle < 112.5) dir = 90;
-            else dir = 135;
-            m_sobelDirection[idx] = dir;
+            const int center = static_cast<int>(gray[row + x]);
+            const int val = std::abs(
+                4 * center
+                - static_cast<int>(gray[row + x - 1])
+                - static_cast<int>(gray[row + x + 1])
+                - static_cast<int>(gray[up + x])
+                - static_cast<int>(gray[down + x]));
+            edge[row + x] = static_cast<quint16>(val);
         }
     }
 
-    for (int y = 1; y < h - 1; ++y) {
-        for (int x = 1; x < w - 1; ++x) {
-            const int idx = y * w + x;
-            const int mag = m_sobelMagnitude[idx];
-            int m1 = 0;
-            int m2 = 0;
-            switch (m_sobelDirection[idx]) {
-            case 0:
-                m1 = m_sobelMagnitude[idx - 1];
-                m2 = m_sobelMagnitude[idx + 1];
-                break;
-            case 45:
-                m1 = m_sobelMagnitude[(y - 1) * w + (x + 1)];
-                m2 = m_sobelMagnitude[(y + 1) * w + (x - 1)];
-                break;
-            case 90:
-                m1 = m_sobelMagnitude[(y - 1) * w + x];
-                m2 = m_sobelMagnitude[(y + 1) * w + x];
-                break;
-            default:
-                m1 = m_sobelMagnitude[(y - 1) * w + (x - 1)];
-                m2 = m_sobelMagnitude[(y + 1) * w + (x + 1)];
-                break;
-            }
-            m_cannyNms[idx] = (mag >= m1 && mag >= m2) ? mag : 0;
+    m_laplacianCacheReady = true;
+    return true;
+}
+
+bool EdgeSharpener::buildIntegralCacheIfNeeded() {
+    if (m_integralCacheReady) return true;
+    if (m_cachedW <= 0 || m_cachedH <= 0 || m_gray.isEmpty()) return false;
+
+    const int w = m_cachedW;
+    const int h = m_cachedH;
+    const qint64 iw = static_cast<qint64>(w) + 1;
+    const qint64 total = iw * (static_cast<qint64>(h) + 1);
+    if (total <= 0 || total > 200000000LL) return false;
+
+    try {
+        m_integral = QVector<quint64>(static_cast<int>(total), 0ULL);
+    } catch (const std::bad_alloc&) {
+        m_integral.clear();
+        return false;
+    }
+
+    const quint8* gray = m_gray.constData();
+    quint64* integ = m_integral.data();
+    for (int j = 1; j <= h; ++j) {
+        const quint8* grayRow = gray + static_cast<qint64>(j - 1) * w;
+        const quint64* aboveRow = integ + static_cast<qint64>(j - 1) * iw;
+        quint64* curRow = integ + static_cast<qint64>(j) * iw;
+        quint64 rowSum = 0;
+        for (int i = 1; i <= w; ++i) {
+            rowSum += static_cast<quint64>(grayRow[i - 1]);
+            curRow[i] = aboveRow[i] + rowSum;
         }
+    }
+
+    m_integralCacheReady = true;
+    return true;
+}
+
+bool EdgeSharpener::buildCannyCacheIfNeeded() {
+    if (m_cannyCacheReady) return true;
+    if (m_cachedW <= 2 || m_cachedH <= 2 || m_gray.isEmpty()) return false;
+
+    const int w = m_cachedW;
+    const int h = m_cachedH;
+
+    try {
+        // 仅在构建 NMS 期间临时分配 Sobel 缓冲，构建完成后立即释放，省去 5 B/px 常驻内存
+        QVector<quint16> sobelMagnitude(w * h, 0);
+        QVector<uchar> sobelDirection(w * h, 0);
+        m_cannyNms = QVector<quint16>(w * h, 0);
+
+        const quint8* gray = m_gray.constData();
+        quint16* magData = sobelMagnitude.data();
+        uchar* dirData = sobelDirection.data();
+        quint16* nmsData = m_cannyNms.data();
+
+        for (int y = 1; y < h - 1; ++y) {
+            const int up = (y - 1) * w;
+            const int row = y * w;
+            const int down = (y + 1) * w;
+            for (int x = 1; x < w - 1; ++x) {
+                const int a = gray[up + x - 1];
+                const int b = gray[up + x];
+                const int c = gray[up + x + 1];
+                const int d = gray[row + x - 1];
+                const int f = gray[row + x + 1];
+                const int g = gray[down + x - 1];
+                const int hVal = gray[down + x];
+                const int i = gray[down + x + 1];
+
+                const int gx = -a + c - 2 * d + 2 * f - g + i;
+                const int gy = a + 2 * b + c - g - 2 * hVal - i;
+                const int magSq = gx * gx + gy * gy;
+                magData[row + x] = (magSq > 0)
+                    ? static_cast<quint16>(std::sqrt(static_cast<float>(magSq)))
+                    : 0;
+
+                // 用整数斜率比较替代 atan2：tan(22.5°)≈0.4142, tan(67.5°)≈2.4142
+                const int ax = std::abs(gx);
+                const int ay = std::abs(gy);
+                uchar dir = 0;
+                if (ay * 1000 < ax * 414) {
+                    dir = 0;
+                } else if (ay * 1000 >= ax * 2414) {
+                    dir = 90;
+                } else if ((gx >= 0 && gy >= 0) || (gx <= 0 && gy <= 0)) {
+                    dir = 45;
+                } else {
+                    dir = 135;
+                }
+                dirData[row + x] = dir;
+            }
+        }
+
+        for (int y = 1; y < h - 1; ++y) {
+            const int up = (y - 1) * w;
+            const int row = y * w;
+            const int down = (y + 1) * w;
+            for (int x = 1; x < w - 1; ++x) {
+                const int idx = row + x;
+                const quint16 mag = magData[idx];
+                if (mag == 0) continue;
+                quint16 m1 = 0;
+                quint16 m2 = 0;
+                switch (dirData[idx]) {
+                case 0:
+                    m1 = magData[idx - 1];
+                    m2 = magData[idx + 1];
+                    break;
+                case 45:
+                    m1 = magData[up + x + 1];
+                    m2 = magData[down + x - 1];
+                    break;
+                case 90:
+                    m1 = magData[up + x];
+                    m2 = magData[down + x];
+                    break;
+                default:
+                    m1 = magData[up + x - 1];
+                    m2 = magData[down + x + 1];
+                    break;
+                }
+                nmsData[idx] = (mag >= m1 && mag >= m2) ? mag : 0;
+            }
+        }
+    } catch (const std::bad_alloc&) {
+        m_cannyNms.clear();
+        m_cannyCacheReady = false;
+        return false;
     }
 
     m_cannyCacheReady = true;
+    return true;
 }
 
-int EdgeSharpener::averageGrayInBox(int x0, int y0, int x1, int y1) const {
-    if (m_cachedW <= 0 || m_cachedH <=0) return 128;
-    x0 = std::max(0, std::min(x0, m_cachedW-1));
-    x1 = std::max(0, std::min(x1, m_cachedW-1));
-    y0 = std::max(0, std::min(y0, m_cachedH-1));
-    y1 = std::max(0, std::min(y1, m_cachedH-1));
+int EdgeSharpener::averageGrayInBox(int x0, int y0, int x1, int y1) {
+    if (m_cachedW <= 0 || m_cachedH <= 0) return 128;
+    if (!buildIntegralCacheIfNeeded()) return 128;
+    x0 = std::max(0, std::min(x0, m_cachedW - 1));
+    x1 = std::max(0, std::min(x1, m_cachedW - 1));
+    y0 = std::max(0, std::min(y0, m_cachedH - 1));
+    y1 = std::max(0, std::min(y1, m_cachedH - 1));
     if (x1 < x0 || y1 < y0) return 128;
-    int w = m_cachedW; int iw = w+1;
-    quint64 A = m_integral[y0*iw + x0];
-    quint64 B = m_integral[y0*iw + (x1+1)];
-    quint64 C = m_integral[(y1+1)*iw + x0];
-    quint64 D = m_integral[(y1+1)*iw + (x1+1)];
-    quint64 sum = D + A - B - C;
-    quint64 cnt = (quint64)(x1 - x0 + 1) * (quint64)(y1 - y0 + 1);
+    const qint64 iw = static_cast<qint64>(m_cachedW) + 1;
+    const quint64 A = m_integral[static_cast<int>(y0 * iw + x0)];
+    const quint64 B = m_integral[static_cast<int>(y0 * iw + (x1 + 1))];
+    const quint64 C = m_integral[static_cast<int>((y1 + 1) * iw + x0)];
+    const quint64 D = m_integral[static_cast<int>((y1 + 1) * iw + (x1 + 1))];
+    const quint64 sum = D + A - B - C;
+    const quint64 cnt = static_cast<quint64>(x1 - x0 + 1) * static_cast<quint64>(y1 - y0 + 1);
     if (cnt == 0) return 128;
     return static_cast<int>(sum / cnt);
 }
 
 int EdgeSharpener::calculateEdgeStrength(const QImage& img, int x, int y) {
-    int w = img.width();
-    int h = img.height();
+    const int w = img.width();
+    const int h = img.height();
     if (x <= 0 || x >= w - 1 || y <= 0 || y >= h - 1) return 0;
-    int center = qGray(img.pixel(x, y));
-    int edgeVal = std::abs(
+    const int center = qGray(img.pixel(x, y));
+    return std::abs(
         4 * center - qGray(img.pixel(x - 1, y))
                    - qGray(img.pixel(x + 1, y))
                    - qGray(img.pixel(x, y - 1))
-                   - qGray(img.pixel(x, y + 1))
-    );
-    return edgeVal;
+                   - qGray(img.pixel(x, y + 1)));
 }
 
-QImage EdgeSharpener::buildLaplacianMask(int edgeThreshMin, int edgeThreshMax) const {
+QImage EdgeSharpener::buildLaplacianMask(int edgeThreshMin, int edgeThreshMax) {
+    if (!buildLaplacianCacheIfNeeded()) return QImage();
     const int w = m_cachedW;
     const int h = m_cachedH;
     QImage edgeMask(w, h, QImage::Format_Grayscale8);
+    if (edgeMask.isNull()) return QImage();
     edgeMask.fill(0);
+
+    const quint16* edge = m_edgeStrength.constData();
     for (int y = 1; y < h - 1; ++y) {
         uchar* line = edgeMask.scanLine(y);
+        const int row = y * w;
         for (int x = 1; x < w - 1; ++x) {
-            const int ev = m_edgeStrength[y * w + x];
+            const int ev = static_cast<int>(edge[row + x]);
             if (ev > edgeThreshMin && ev < edgeThreshMax) line[x] = 255;
         }
     }
@@ -199,72 +331,99 @@ QImage EdgeSharpener::buildLaplacianMask(int edgeThreshMin, int edgeThreshMax) c
 }
 
 QImage EdgeSharpener::buildCannyMask(int edgeThreshMin, int edgeThreshMax) {
-    buildCannyCacheIfNeeded();
+    if (!buildCannyCacheIfNeeded()) return QImage();
     const int w = m_cachedW;
     const int h = m_cachedH;
 
     int low = qBound(0, edgeThreshMin, 4096);
     int high = qBound(0, edgeThreshMax, 4096);
     if (low > high) std::swap(low, high);
+    // 防止 low==0 时把零梯度平坦区全图洪泛成边缘（导致超大栈与卡死/OOM）
+    const int effectiveLow = qMax(1, low);
+    const int effectiveHigh = qMax(1, high);
 
     QImage edgeMask(w, h, QImage::Format_Grayscale8);
+    if (edgeMask.isNull()) return QImage();
     edgeMask.fill(0);
-    QVector<char> visited(w * h, 0);
-    QVector<QPoint> stack;
 
-    for (int y = 1; y < h - 1; ++y) {
-        for (int x = 1; x < w - 1; ++x) {
-            const int idx = y * w + x;
-            if (visited[idx] || m_cannyNms[idx] < high) continue;
+    try {
+        QVector<uchar> visited(w * h, 0);
+        QVector<int> stack;
+        stack.reserve(4096);
 
-            stack.clear();
-            stack.append(QPoint(x, y));
-            visited[idx] = 1;
+        const quint16* nms = m_cannyNms.constData();
+        uchar* visitedData = visited.data();
+        uchar* maskBits = edgeMask.bits();
+        const int bpl = edgeMask.bytesPerLine();
 
-            while (!stack.isEmpty()) {
-                const QPoint p = stack.takeLast();
-                edgeMask.scanLine(p.y())[p.x()] = 255;
-                for (int dy = -1; dy <= 1; ++dy) {
-                    for (int dx = -1; dx <= 1; ++dx) {
-                        if (dx == 0 && dy == 0) continue;
-                        const int nx = p.x() + dx;
-                        const int ny = p.y() + dy;
-                        if (nx <= 0 || nx >= w - 1 || ny <= 0 || ny >= h - 1) continue;
-                        const int nidx = ny * w + nx;
-                        if (visited[nidx]) continue;
-                        if (m_cannyNms[nidx] >= low) {
-                            visited[nidx] = 1;
-                            stack.append(QPoint(nx, ny));
+        for (int y = 1; y < h - 1; ++y) {
+            const int row = y * w;
+            for (int x = 1; x < w - 1; ++x) {
+                const int idx = row + x;
+                if (visitedData[idx] || static_cast<int>(nms[idx]) < effectiveHigh) continue;
+
+                stack.clear();
+                stack.append(idx);
+                visitedData[idx] = 1;
+
+                while (!stack.isEmpty()) {
+                    const int cur = stack.takeLast();
+                    const int px = cur % w;
+                    const int py = cur / w;
+                    maskBits[py * bpl + px] = 255;
+
+                    for (int dy = -1; dy <= 1; ++dy) {
+                        const int ny = py + dy;
+                        if (ny <= 0 || ny >= h - 1) continue;
+                        const int nrow = ny * w;
+                        for (int dx = -1; dx <= 1; ++dx) {
+                            if (dx == 0 && dy == 0) continue;
+                            const int nx = px + dx;
+                            if (nx <= 0 || nx >= w - 1) continue;
+                            const int nidx = nrow + nx;
+                            if (!visitedData[nidx] && static_cast<int>(nms[nidx]) >= effectiveLow) {
+                                visitedData[nidx] = 1;
+                                stack.append(nidx);
+                            }
                         }
                     }
                 }
             }
         }
+    } catch (const std::bad_alloc&) {
+        return QImage();
     }
+
     return edgeMask;
 }
 
 QColor EdgeSharpener::determineEdgeColor(const QImage& srcImage, int x, int y, int autoInvertRange) {
-    int w = srcImage.width();
-    int h = srcImage.height();
-    if (autoInvertRange == -1) return QColor(0,0,0);
-    if (autoInvertRange == 0) return QColor(255,255,255);
-    long long sumGray = 0; int count = 0;
+    const int w = srcImage.width();
+    const int h = srcImage.height();
+    if (autoInvertRange == -1) return QColor(0, 0, 0);
+    if (autoInvertRange == 0) return QColor(255, 255, 255);
+    long long sumGray = 0;
+    int count = 0;
     for (int dy = -autoInvertRange; dy <= autoInvertRange; ++dy) {
+        const int ny = y + dy;
+        if (ny < 0 || ny >= h) continue;
         for (int dx = -autoInvertRange; dx <= autoInvertRange; ++dx) {
-            int nx = x + dx; int ny = y + dy;
-            if (nx >=0 && nx < w && ny >=0 && ny < h) { sumGray += qGray(srcImage.pixel(nx,ny)); ++count; }
+            const int nx = x + dx;
+            if (nx >= 0 && nx < w) {
+                sumGray += qGray(srcImage.pixel(nx, ny));
+                ++count;
+            }
         }
     }
-    int avg = (count>0) ? (int)(sumGray / count) : 128;
-    return (avg > 128) ? QColor(0,0,0) : QColor(255,255,255);
+    const int avg = (count > 0) ? static_cast<int>(sumGray / count) : 128;
+    return (avg > 128) ? QColor(0, 0, 0) : QColor(255, 255, 255);
 }
 
 QImage EdgeSharpener::processEdgeSharpening(const QImage& srcImage,
-    int edgeThreshMin,int edgeThreshMax,int autoInvertRange,
-    bool useMetal,const QColor& metalColor,
-    bool enablePreFilter,int gaussianKernelSize,double gaussianSigma,
-    bool enableDouglasPeucker,double dpTolerance,int dpLineWidth) {
+    int edgeThreshMin, int edgeThreshMax, int autoInvertRange,
+    bool useMetal, const QColor& metalColor,
+    bool enablePreFilter, int gaussianKernelSize, double gaussianSigma,
+    bool enableDouglasPeucker, double dpTolerance, int dpLineWidth) {
 
     return processEdgeOperation(
         srcImage,
@@ -279,74 +438,89 @@ QImage EdgeSharpener::processEdgeSharpening(const QImage& srcImage,
         gaussianSigma,
         enableDouglasPeucker,
         dpTolerance,
-        dpLineWidth
-    );
+        dpLineWidth);
 }
 
 QImage EdgeSharpener::processEdgeOperation(const QImage& srcImage,
     OperationMode mode,
-    int edgeThreshMin,int edgeThreshMax,int autoInvertRange,
-    bool useMetal,const QColor& metalColor,
-    bool enablePreFilter,int gaussianKernelSize,double gaussianSigma,
-    bool enableDouglasPeucker,double dpTolerance,int dpLineWidth) {
+    int edgeThreshMin, int edgeThreshMax, int autoInvertRange,
+    bool useMetal, const QColor& metalColor,
+    bool enablePreFilter, int gaussianKernelSize, double gaussianSigma,
+    bool enableDouglasPeucker, double dpTolerance, int dpLineWidth) {
 
     if (srcImage.isNull()) return QImage();
-    // 通过工作图缓存获取稳定的预处理输入，避免拖动时每帧重建缓存。
-    const QImage working = acquireWorkingImage(srcImage, enablePreFilter, gaussianKernelSize, gaussianSigma);
-    buildCacheIfNeeded(working);
-    int w = m_cachedW; int h = m_cachedH;
-    QImage result = srcImage.convertToFormat(QImage::Format_ARGB32);
+    if (!ensureGrayCache(srcImage, enablePreFilter, gaussianKernelSize, gaussianSigma)) return QImage();
 
-    QImage edgeMask;
-    if (mode == OperationMode::StrokeCanny) edgeMask = buildCannyMask(edgeThreshMin, edgeThreshMax);
-    else edgeMask = buildLaplacianMask(edgeThreshMin, edgeThreshMax);
+    const int w = m_cachedW;
+    const int h = m_cachedH;
+    QImage result = srcImage.convertToFormat(QImage::Format_ARGB32);
+    if (result.isNull()) return QImage();
+
+    QImage edgeMask = (mode == OperationMode::StrokeCanny)
+        ? buildCannyMask(edgeThreshMin, edgeThreshMax)
+        : buildLaplacianMask(edgeThreshMin, edgeThreshMax);
+    if (edgeMask.isNull()) return result;
 
     if (enableDouglasPeucker) {
-        auto components = extractConnectedComponents(edgeMask);
-        QImage canvas = srcImage.convertToFormat(QImage::Format_ARGB32);
-        QPainter painter(&canvas);
-        painter.setRenderHint(QPainter::Antialiasing, true);
-        for (const auto &comp : components) {
-            QVector<QPoint> simplified; douglasPeuckerSimplify(comp, dpTolerance, simplified);
-            if (simplified.size()>=2) {
-                QColor edgeColor;
-                if (useMetal) edgeColor = metalColor.isValid() ? metalColor : QColor(218,165,32);
-                else edgeColor = determineEdgeColor(srcImage, comp.first().x(), comp.first().y(), autoInvertRange);
-                QPen pen(edgeColor);
-                pen.setWidth(qMax(1, dpLineWidth));
-                painter.setPen(pen);
-                QVector<QPointF> fp; fp.reserve(simplified.size()); for (auto &p: simplified) fp.append(QPointF(p));
-                painter.drawPolyline(fp.constData(), fp.size());
-            }
-        }
-        painter.end();
-        return canvas;
-    } else {
-        // per-pixel coloring
-        for (int y=1;y<h-1;++y) for (int x=1;x<w-1;++x) {
-            if (!edgeMask.constScanLine(y)[x]) continue;
-            QColor edgeColor;
-            if (useMetal) {
-                edgeColor = metalColor.isValid() ? metalColor : QColor(218,165,32);
-            } else {
-                if (autoInvertRange == -1) edgeColor = QColor(0,0,0);
-                else if (autoInvertRange == 0) edgeColor = QColor(255,255,255);
-                else {
-                    int r = autoInvertRange; int avg = averageGrayInBox(x-r,y-r,x+r,y+r);
-                    edgeColor = (avg>128)?QColor(0,0,0):QColor(255,255,255);
+        try {
+            const auto components = extractConnectedComponents(edgeMask);
+            QPainter painter(&result);
+            painter.setRenderHint(QPainter::Antialiasing, true);
+            for (const auto& comp : components) {
+                QVector<QPoint> simplified;
+                douglasPeuckerSimplify(comp, dpTolerance, simplified);
+                if (simplified.size() >= 2) {
+                    QColor edgeColor;
+                    if (useMetal) edgeColor = metalColor.isValid() ? metalColor : QColor(218, 165, 32);
+                    else edgeColor = determineEdgeColor(srcImage, comp.first().x(), comp.first().y(), autoInvertRange);
+                    QPen pen(edgeColor);
+                    pen.setWidth(qMax(1, dpLineWidth));
+                    painter.setPen(pen);
+                    QVector<QPointF> fp;
+                    fp.reserve(simplified.size());
+                    for (const auto& p : simplified) fp.append(QPointF(p));
+                    painter.drawPolyline(fp.constData(), fp.size());
                 }
             }
-            result.setPixel(x,y, edgeColor.rgb());
+            painter.end();
+            return result;
+        } catch (const std::bad_alloc&) {
+            return QImage();
         }
-        return result;
     }
+
+    if (!useMetal && autoInvertRange > 0 && !buildIntegralCacheIfNeeded()) {
+        return QImage();
+    }
+
+    const QRgb metalRgb = (metalColor.isValid() ? metalColor : QColor(218, 165, 32)).rgb();
+    const QRgb blackRgb = qRgb(0, 0, 0);
+    const QRgb whiteRgb = qRgb(255, 255, 255);
+
+    for (int y = 1; y < h - 1; ++y) {
+        const uchar* em = edgeMask.constScanLine(y);
+        QRgb* resLine = reinterpret_cast<QRgb*>(result.scanLine(y));
+        for (int x = 1; x < w - 1; ++x) {
+            if (!em[x]) continue;
+            if (useMetal) {
+                resLine[x] = metalRgb;
+            } else if (autoInvertRange == -1) {
+                resLine[x] = blackRgb;
+            } else if (autoInvertRange == 0) {
+                resLine[x] = whiteRgb;
+            } else {
+                const int r = autoInvertRange;
+                const int avg = averageGrayInBox(x - r, y - r, x + r, y + r);
+                resLine[x] = (avg > 128) ? blackRgb : whiteRgb;
+            }
+        }
+    }
+    return result;
 }
 
 QImage EdgeSharpener::buildEdgeMaskForImage(const QImage& srcImage, OperationMode mode, int edgeThreshMin, int edgeThreshMax, bool enablePreFilter, int gaussianKernelSize, double gaussianSigma) {
     if (srcImage.isNull()) return QImage();
-    // 通过工作图缓存获取稳定的预处理输入，避免拖动时每帧重建缓存。
-    const QImage working = acquireWorkingImage(srcImage, enablePreFilter, gaussianKernelSize, gaussianSigma);
-    buildCacheIfNeeded(working);
+    if (!ensureGrayCache(srcImage, enablePreFilter, gaussianKernelSize, gaussianSigma)) return QImage();
     if (mode == OperationMode::StrokeCanny) return buildCannyMask(edgeThreshMin, edgeThreshMax);
     return buildLaplacianMask(edgeThreshMin, edgeThreshMax);
 }

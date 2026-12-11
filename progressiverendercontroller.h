@@ -36,6 +36,14 @@ public:
     void sliderReleased(const QSize& sourceSize);
 
     /**
+     * @brief 离散参数修改（如 +/- 按钮、手动输入、大图初次导入）：
+     *        小图直接输出全分辨率；大图先输出快速预览并在短暂停顿后细化至全分辨率。
+     * @param sourceSize 原图尺寸
+     * @param refineDelayMs 停顿后开始细化的延迟（毫秒）
+     */
+    void scheduleProgressiveUpdate(const QSize& sourceSize, int refineDelayMs = 120);
+
+    /**
      * @brief 使旧渲染请求失效，并返回新的渲染代次
      * @return 新的有效渲染代次
      */
@@ -68,6 +76,7 @@ private:
 
     // 拖动预览状态：计时器限制帧率，待处理标记用于合并密集事件。
     QTimer m_interactiveTimer;
+    QTimer m_discreteRefineTimer;
     QSize m_sourceSize;
     bool m_interactivePending = false;
 
