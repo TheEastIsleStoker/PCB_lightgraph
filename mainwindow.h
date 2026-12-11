@@ -106,6 +106,7 @@ private:
     void updateCompositePreview(const QImage& img);
     void updateLayerPreview(QLabel* label, const QImage& img, PreviewState& state);
     void updateVisibleLayerPreviews();
+    EdgeSharpener::OperationMode edgeOperationMode() const;
     void releaseHeavyCaches();
     bool mapLabelToImage(const QPoint& labelPos, QPoint& imgPos) const;
     void clampPreviewPan();
@@ -191,7 +192,13 @@ private:
     QCheckBox *check_edgeEnable;
     QRadioButton *radio_edgeStroke;
     QRadioButton *radio_edgeEnhance;
+    QRadioButton *radio_edgeLineArt;
     QSlider *s_edgeThresh, *s_autoInvert, *s_edgeThreshMax;
+    QSlider *s_edgeLineWidth, *s_edgeDenoiseArea;
+    enum {
+        DefaultEdgeLineWidth = 1, MaxEdgeLineWidth = 5,
+        DefaultEdgeDenoiseArea = 6, MaxEdgeDenoiseArea = 50
+    };
     QSlider *s_autoSense;
     QSlider *s_copperDepth; // 敷铜层较深阈值
     QSlider *s_ledIntensity; // 灯光中心不透明度控制 (0-255)

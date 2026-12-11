@@ -46,7 +46,16 @@ bool MainWindow::validateProjectArgs(const QJsonObject& root, const QSize& size,
     for (const QString& name : numeric) if (controls.contains(name) && !validInteger(controls[name])) return false;
     const QStringList checks{"lightEnable", "showLEDOverlay", "bareSubstrateEnable", "bareSubstrateGrayMode", "edgeEnable", "useMetalEdge", "exposeMetalEdge"};
     for (const QString& name : checks) if (controls.contains(name) && !controls[name].isBool()) return false;
-    if (controls.contains("edgeMode") && controls["edgeMode"].toString() != "stroke" && controls["edgeMode"].toString() != "enhance") return false;
+    if (controls.contains("edgeMode")) {
+        const QString mode = controls["edgeMode"].toString();
+        if (mode != "stroke" && mode != "enhance" && mode != "lineart") return false;
+    }
+    const auto validRange = [&](const QString& name, int min, int max) {
+        if (!controls.contains(name)) return true;
+        const QJsonValue value = controls[name];
+        return validInteger(value) && value.toInt() >= min && value.toInt() <= max;
+    };
+    if (!validRange("edgeLineWidth", 1, MaxEdgeLineWidth) || !validRange("edgeDenoiseArea", 0, MaxEdgeDenoiseArea)) return false;
     if (root.contains("experimental") && !root["experimental"].isObject()) return false;
     const QJsonObject experimental = root["experimental"].toObject();
     for (auto it = experimental.begin(); it != experimental.end(); ++it) {

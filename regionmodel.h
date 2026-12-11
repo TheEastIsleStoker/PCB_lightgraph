@@ -11,11 +11,13 @@
 
 namespace Regions {
 enum Parameter { Gold, Silk, Trans, Copper, BareMin, BareMax, BareSimilarity, EdgeMin, EdgeMax, ParameterCount };
+constexpr int DefaultEdgeLow = 30;
+constexpr int DefaultEdgeHigh = 85;
 enum class Tool { Select, Rectangle, Lasso, Brush, Wand };
 enum class Operation { New, Add, Subtract };
 struct Parameters {
     std::array<int, ParameterCount> values;
-    Parameters() : values{{45, 180, 120, 150, 20, 65, 80, 50, 200}} {}
+    Parameters() : values{{45, 180, 120, 150, 20, 65, 80, DefaultEdgeLow, DefaultEdgeHigh}} {}
     int& operator[](int key) { return values.at(key); }
     int operator[](int key) const { return values.at(key); }
     bool operator==(const Parameters& other) const { return values == other.values; }

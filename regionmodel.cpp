@@ -13,7 +13,7 @@ QString key(int p) {
     return QString::fromLatin1(keys[p]);
 }
 QString title(int p) {
-    static const char* names[] = {"金色/银色判定", "丝印阈值", "基材透光阈值", "敷铜层较深阈值", "灰度下限A (%)", "灰度上限B (%)", "颜色相似度C (%)", "强边缘阈值/边缘下限阈值", "弱边缘阈值/边缘上限阈值"};
+    static const char* names[] = {"金色/银色判定", "丝印阈值", "基材透光阈值", "敷铜层较深阈值", "灰度下限A (%)", "灰度上限B (%)", "颜色相似度C (%)", "弱边缘/下限阈值", "强边缘/上限阈值"};
     return QString::fromUtf8(names[p]);
 }
 Parameters effective(const Parameters& globals, const Region& r) {

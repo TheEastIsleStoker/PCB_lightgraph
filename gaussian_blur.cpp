@@ -1,212 +1,151 @@
 #include "gaussian_blur.h"
-#include <QVector>
-#include <QtGlobal>
 #include <cmath>
-#include <new>
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#include <emmintrin.h>
+#define EDGE_GAUSSIAN_SSE2
+#endif
 
+namespace EdgeRgb {
 namespace {
-static int clampOddKernelSize(int kernelSize) {
-    if (kernelSize < 3) kernelSize = 3;
-    if (kernelSize > 7) kernelSize = 7;
-    if ((kernelSize % 2) == 0) --kernelSize;
-    if (kernelSize < 3) kernelSize = 3;
-    return kernelSize;
+constexpr int WeightBits = 8; // 255 * 256 plus rounding fits in an unsigned 16-bit lane.
+constexpr int WeightSum = 1 << WeightBits;
+constexpr QRgb RgbMask = 0x00ffffffu;
+
+QRgb roundedRgb(quint64 sum) {
+    constexpr quint64 rounding = (WeightSum / 2) * (1ull | (1ull << 21) | (1ull << 42));
+    sum = (sum + rounding) >> WeightBits;
+    return QRgb((sum & 0xffu) | ((sum >> 13) & 0xff00u) | ((sum >> 26) & 0xff0000u));
 }
 
-static double sanitizeSigma(double sigma) {
-    if (!std::isfinite(sigma) || sigma < 0.1) return 0.1;
-    if (sigma > 50.0) return 50.0;
-    return sigma;
+template<int Radius>
+QRgb weightedRgb(QRgb center, const QRgb (&left)[Radius], const QRgb (&right)[Radius], const int* weights) {
+    QRgb delta = 0;
+    for (int i = 0; i < Radius; ++i) delta |= (left[i] ^ center) | (right[i] ^ center);
+    if (!(delta & RgbMask)) return center & RgbMask;
+
+    quint64 sum = pack(center) * weights[0];
+    for (int i = 0; i < Radius; ++i) sum += (pack(left[i]) + pack(right[i])) * weights[i + 1];
+    return roundedRgb(sum);
 }
 
-// 16-bit fixed-point normalized 1D Gaussian kernel (sum == 65536).
-static QVector<int> buildGaussian1DKernelFixed(int kernelSize, double sigma) {
-    kernelSize = clampOddKernelSize(kernelSize);
-    sigma = sanitizeSigma(sigma);
-    const int radius = kernelSize / 2;
-    QVector<double> w(kernelSize);
-    const double twoSigma2 = 2.0 * sigma * sigma;
-    double sum = 0.0;
-    for (int i = -radius; i <= radius; ++i) {
-        const double v = std::exp(-(i * i) / twoSigma2);
-        w[i + radius] = v;
-        sum += v;
+#ifdef EDGE_GAUSSIAN_SSE2
+template<int Radius, typename Load>
+__m128i weightedFour(Load load, const __m128i* weights) {
+    const __m128i zero = _mm_setzero_si128();
+    const __m128i round = _mm_set1_epi16(WeightSum / 2);
+    const __m128i center = load(0);
+    __m128i left[Radius], right[Radius];
+    __m128i delta = zero;
+    for (int i = 0; i < Radius; ++i) {
+        left[i] = load(-i - 1);
+        right[i] = load(i + 1);
+        delta = _mm_or_si128(delta, _mm_or_si128(_mm_xor_si128(left[i], center), _mm_xor_si128(right[i], center)));
     }
+    if (_mm_movemask_epi8(_mm_cmpeq_epi32(delta, zero)) == 0xffff) return center;
 
-    QVector<int> fixed(kernelSize, 0);
-    if (sum <= 0.0 || !std::isfinite(sum)) {
-        fixed[radius] = 65536;
-        return fixed;
+    __m128i lo = _mm_add_epi16(round, _mm_mullo_epi16(_mm_unpacklo_epi8(center, zero), weights[0]));
+    __m128i hi = _mm_add_epi16(round, _mm_mullo_epi16(_mm_unpackhi_epi8(center, zero), weights[0]));
+    for (int i = 0; i < Radius; ++i) {
+        const __m128i a = _mm_add_epi16(_mm_unpacklo_epi8(left[i], zero), _mm_unpacklo_epi8(right[i], zero));
+        const __m128i b = _mm_add_epi16(_mm_unpackhi_epi8(left[i], zero), _mm_unpackhi_epi8(right[i], zero));
+        lo = _mm_add_epi16(lo, _mm_mullo_epi16(a, weights[i + 1]));
+        hi = _mm_add_epi16(hi, _mm_mullo_epi16(b, weights[i + 1]));
     }
-
-    int fixedSum = 0;
-    for (int i = 0; i < kernelSize; ++i) {
-        fixed[i] = qRound((w[i] / sum) * 65536.0);
-        fixedSum += fixed[i];
-    }
-    fixed[radius] += (65536 - fixedSum);
-    return fixed;
-}
+    return _mm_packus_epi16(_mm_srli_epi16(lo, WeightBits), _mm_srli_epi16(hi, WeightBits));
 }
 
-QImage applyGaussianBlur(const QImage& srcImage, int kernelSize, double sigma) {
-    if (srcImage.isNull() || srcImage.width() <= 0 || srcImage.height() <= 0) return srcImage;
-    kernelSize = clampOddKernelSize(kernelSize);
-
-    const QVector<int> weights = buildGaussian1DKernelFixed(kernelSize, sigma);
-    const int radius = kernelSize / 2;
-
-    const QImage src = (srcImage.format() == QImage::Format_ARGB32 || srcImage.format() == QImage::Format_RGB32)
-        ? srcImage
-        : srcImage.convertToFormat(QImage::Format_ARGB32);
-    if (src.isNull()) return srcImage;
-
-    QImage temp(src.size(), QImage::Format_ARGB32);
-    QImage dst(src.size(), QImage::Format_ARGB32);
-    if (temp.isNull() || dst.isNull()) return srcImage;
-
-    const int w = src.width();
-    const int h = src.height();
-    const bool hasAlpha = (src.format() == QImage::Format_ARGB32);
-
-    // Horizontal pass
-    for (int y = 0; y < h; ++y) {
-        const QRgb* inLine = reinterpret_cast<const QRgb*>(src.constScanLine(y));
-        QRgb* outLine = reinterpret_cast<QRgb*>(temp.scanLine(y));
-        for (int x = 0; x < w; ++x) {
-            int a = 32768, r = 32768, g = 32768, b = 32768;
-            for (int k = -radius; k <= radius; ++k) {
-                const int sx = qBound(0, x + k, w - 1);
-                const QRgb px = inLine[sx];
-                const int wt = weights[k + radius];
-                if (hasAlpha) a += qAlpha(px) * wt;
-                r += qRed(px) * wt;
-                g += qGreen(px) * wt;
-                b += qBlue(px) * wt;
-            }
-            outLine[x] = qRgba(
-                qBound(0, r >> 16, 255),
-                qBound(0, g >> 16, 255),
-                qBound(0, b >> 16, 255),
-                hasAlpha ? qBound(0, a >> 16, 255) : 255);
-        }
-    }
-
-    // Vertical pass using direct scanline pointers
-    QVector<const QRgb*> rows(h);
-    for (int y = 0; y < h; ++y) {
-        rows[y] = reinterpret_cast<const QRgb*>(temp.constScanLine(y));
-    }
-
-    for (int y = 0; y < h; ++y) {
-        QRgb* outLine = reinterpret_cast<QRgb*>(dst.scanLine(y));
-        const QRgb* kRows[7];
-        for (int k = -radius; k <= radius; ++k) {
-            kRows[k + radius] = rows[qBound(0, y + k, h - 1)];
-        }
-        for (int x = 0; x < w; ++x) {
-            int a = 32768, r = 32768, g = 32768, b = 32768;
-            for (int i = 0; i < kernelSize; ++i) {
-                const QRgb px = kRows[i][x];
-                const int wt = weights[i];
-                if (hasAlpha) a += qAlpha(px) * wt;
-                r += qRed(px) * wt;
-                g += qGreen(px) * wt;
-                b += qBlue(px) * wt;
-            }
-            outLine[x] = qRgba(
-                qBound(0, r >> 16, 255),
-                qBound(0, g >> 16, 255),
-                qBound(0, b >> 16, 255),
-                hasAlpha ? qBound(0, a >> 16, 255) : 255);
-        }
-    }
-
-    return dst;
+__m128i loadFour(const QRgb* p) {
+    return _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
+}
+#endif
 }
 
-bool applyGaussianBlurGray(const QImage& srcImage, int kernelSize, double sigma, QVector<quint8>& outGray) {
-    if (srcImage.isNull() || srcImage.width() <= 0 || srcImage.height() <= 0) {
-        outGray.clear();
-        return false;
+GaussianRows::GaussianRows(const QImage& source, bool enabled, int kernelSize, double sigma)
+    : m_source(source) {
+    if (!enabled) return;
+    m_radius = (qBound(3, kernelSize, 7) - 1) / 2;
+    sigma = std::isfinite(sigma) ? qBound(0.1, sigma, 50.0) : 0.1;
+    double taps[4] = {1.0};
+    double sum = 1.0;
+    for (int i = 1; i <= m_radius; ++i) {
+        taps[i] = std::exp(-(i * i) / (2.0 * sigma * sigma));
+        sum += 2 * taps[i];
     }
-
-    const int w = srcImage.width();
-    const int h = srcImage.height();
-    const qint64 totalPixels = static_cast<qint64>(w) * static_cast<qint64>(h);
-    if (totalPixels <= 0 || totalPixels > 200000000LL) {
-        outGray.clear();
-        return false;
+    m_weights[0] = WeightSum;
+    for (int i = 1; i <= m_radius; ++i) {
+        m_weights[i] = qRound(taps[i] * WeightSum / sum);
+        m_weights[0] -= 2 * m_weights[i];
     }
+    while (m_radius && !m_weights[m_radius]) --m_radius;
+    if (!m_radius) return;
+    m_horizontal.resize(source.width() * (2 * m_radius + 1));
+    m_output.resize(source.width() * 3);
+}
 
-    kernelSize = clampOddKernelSize(kernelSize);
-    const QVector<int> weights = buildGaussian1DKernelFixed(kernelSize, sigma);
-    const int radius = kernelSize / 2;
-
-    try {
-        QVector<quint8> temp(static_cast<int>(totalPixels));
-        outGray.resize(static_cast<int>(totalPixels));
-
-        const QImage src = (srcImage.format() == QImage::Format_RGB32
-                            || srcImage.format() == QImage::Format_ARGB32
-                            || srcImage.format() == QImage::Format_Grayscale8)
-            ? srcImage
-            : srcImage.convertToFormat(QImage::Format_RGB32);
-        if (src.isNull()) {
-            outGray.clear();
-            return false;
-        }
-
-        const bool isGray = (src.format() == QImage::Format_Grayscale8);
-        QVector<quint8> srcRowGray;
-        if (!isGray) srcRowGray.resize(w);
-
-        // Horizontal pass directly from source row grayscale
-        for (int y = 0; y < h; ++y) {
-            const quint8* inGray = nullptr;
-            if (isGray) {
-                inGray = src.constScanLine(y);
-            } else {
-                const QRgb* inRgb = reinterpret_cast<const QRgb*>(src.constScanLine(y));
-                quint8* dstRow = srcRowGray.data();
-                for (int x = 0; x < w; ++x) {
-                    dstRow[x] = static_cast<quint8>(qGray(inRgb[x]));
-                }
-                inGray = dstRow;
-            }
-
-            quint8* tempLine = temp.data() + static_cast<qint64>(y) * w;
-            for (int x = 0; x < w; ++x) {
-                int acc = 32768;
-                for (int k = -radius; k <= radius; ++k) {
-                    const int sx = qBound(0, x + k, w - 1);
-                    acc += static_cast<int>(inGray[sx]) * weights[k + radius];
-                }
-                tempLine[x] = static_cast<quint8>(qBound(0, acc >> 16, 255));
-            }
-        }
-
-        // Vertical pass
-        const quint8* tempData = temp.constData();
-        quint8* outData = outGray.data();
-        for (int y = 0; y < h; ++y) {
-            const quint8* kRows[7];
-            for (int k = -radius; k <= radius; ++k) {
-                const int sy = qBound(0, y + k, h - 1);
-                kRows[k + radius] = tempData + static_cast<qint64>(sy) * w;
-            }
-            quint8* outLine = outData + static_cast<qint64>(y) * w;
-            for (int x = 0; x < w; ++x) {
-                int acc = 32768;
-                for (int i = 0; i < kernelSize; ++i) {
-                    acc += static_cast<int>(kRows[i][x]) * weights[i];
-                }
-                outLine[x] = static_cast<quint8>(qBound(0, acc >> 16, 255));
-            }
-        }
-        return true;
-    } catch (const std::bad_alloc&) {
-        outGray.clear();
-        return false;
+const QRgb* GaussianRows::row(int y) {
+    switch (m_radius) {
+    case 1: return nextRow<1>(y);
+    case 2: return nextRow<2>(y);
+    case 3: return nextRow<3>(y);
+    default: return reinterpret_cast<const QRgb*>(m_source.constScanLine(y));
     }
+}
+
+template<int Radius>
+void GaussianRows::horizontal(int y) {
+    const int w = m_source.width();
+    const QRgb* input = reinterpret_cast<const QRgb*>(m_source.constScanLine(y));
+    QRgb* out = m_horizontal.data() + (y % (2 * Radius + 1)) * w;
+    const int* weights = m_weights.data();
+    const auto pixel = [&](int x, bool border) {
+        QRgb left[Radius], right[Radius];
+        for (int i = 0; i < Radius; ++i) {
+            left[i] = input[border ? qMax(0, x - i - 1) : x - i - 1];
+            right[i] = input[border ? qMin(w - 1, x + i + 1) : x + i + 1];
+        }
+        return weightedRgb<Radius>(input[x], left, right, weights);
+    };
+    int x = 0;
+    for (; x < qMin(Radius, w); ++x) out[x] = pixel(x, true);
+#ifdef EDGE_GAUSSIAN_SSE2
+    __m128i simdWeights[Radius + 1];
+    for (int i = 0; i <= Radius; ++i) simdWeights[i] = _mm_set1_epi16(short(weights[i]));
+    for (; x <= w - Radius - 4; x += 4) {
+        const auto pixels = weightedFour<Radius>([&](int tap) { return loadFour(input + x + tap); }, simdWeights);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out + x), pixels);
+    }
+#endif
+    for (; x < w - Radius; ++x) out[x] = pixel(x, false);
+    for (; x < w; ++x) out[x] = pixel(x, true);
+}
+
+template<int Radius>
+const QRgb* GaussianRows::nextRow(int y) {
+    const int w = m_source.width();
+    const int last = m_source.height() - 1;
+    while (m_lastHorizontal < qMin(last, y + Radius)) horizontal<Radius>(++m_lastHorizontal);
+    const QRgb* horizontal = m_horizontal.constData();
+    const QRgb* rows[2 * Radius + 1];
+    for (int i = -Radius; i <= Radius; ++i)
+        rows[i + Radius] = horizontal + (qBound(0, y + i, last) % (2 * Radius + 1)) * w;
+    QRgb* out = m_output.data() + (y % 3) * w;
+    int x = 0;
+#ifdef EDGE_GAUSSIAN_SSE2
+    __m128i simdWeights[Radius + 1];
+    for (int i = 0; i <= Radius; ++i) simdWeights[i] = _mm_set1_epi16(short(m_weights[i]));
+    for (; x <= w - 4; x += 4) {
+        const auto pixels = weightedFour<Radius>([&](int tap) { return loadFour(rows[Radius + tap] + x); }, simdWeights);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out + x), pixels);
+    }
+#endif
+    for (; x < w; ++x) {
+        QRgb left[Radius], right[Radius];
+        for (int i = 0; i < Radius; ++i) {
+            left[i] = rows[Radius - i - 1][x];
+            right[i] = rows[Radius + i + 1][x];
+        }
+        out[x] = weightedRgb<Radius>(rows[Radius][x], left, right, m_weights.data());
+    }
+    return out;
+}
 }

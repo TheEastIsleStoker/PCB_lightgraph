@@ -24,6 +24,9 @@ private slots:
     void metalHueWrapsAcrossZeroAnd359();
     void regionOwnerUint32MaxIsRespected();
     void edgeSharpenerHighResAndZeroThresholdSafety();
+    void colorCannyThinsIsoluminantStep();
+    void lineArtPreservesStrokeAndFiltersSpeckles();
+    void laplacianIncludesPeakAt255();
     void ledLayoutBoundingBoxAndGrayscale8Masks();
     void layerGeneratorTinyAndMonoExportSafety();
     void douglasPeuckerIterativeHandlesLargePolyline();
@@ -114,43 +117,127 @@ void StabilityAndControlsTests::regionOwnerUint32MaxIsRespected() {
 }
 
 void StabilityAndControlsTests::edgeSharpenerHighResAndZeroThresholdSafety() {
-    // 1. 全平图像 + Canny low=0, high=0 不能引发全图洪泛死循环或误判全图都是边缘
-    QImage flat(512, 512, QImage::Format_RGB32);
-    flat.fill(qRgb(128, 128, 128));
+    using Mode = EdgeSharpener::OperationMode;
+    QImage flat(17, 11, QImage::Format_RGB32);
+    flat.fill(qRgb(175, 58, 112));
     EdgeSharpener sharp;
-    const QImage flatMask = sharp.buildEdgeMaskForImage(
-        flat, EdgeSharpener::OperationMode::StrokeCanny, 0, 0, true, 5, 1.1);
-    QVERIFY(!flatMask.isNull());
-    int nonZero = 0;
-    for (int y = 0; y < flatMask.height(); ++y) {
-        const uchar* row = flatMask.constScanLine(y);
-        for (int x = 0; x < flatMask.width(); ++x) {
-            if (row[x]) ++nonZero;
-        }
+    for (auto mode : {Mode::StrokeCanny, Mode::LineArt}) {
+        const QImage flatMask = sharp.buildEdgeMaskForImage(flat, mode, 0, 0);
+        QVERIFY(!flatMask.isNull());
+        for (int y = 0; y < flat.height(); ++y)
+            for (int x = 0; x < flat.width(); ++x) QCOMPARE(flatMask.constScanLine(y)[x], uchar(0));
     }
-    QCOMPARE(nonZero, 0);
 
-    // 2. 16MP 高像素图执行高斯预滤波 + Canny + Laplacian 稳定无崩溃
     QImage hi(4000, 4000, QImage::Format_RGB32);
-    hi.fill(qRgb(20, 20, 20));
+    QVERIFY(!hi.isNull());
+    const QRgb background = qRgb(20, 35, 20), highlight = qRgb(240, 225, 235);
+    hi.fill(background);
     for (int y = 1000; y < 2000; ++y) {
         QRgb* row = reinterpret_cast<QRgb*>(hi.scanLine(y));
-        for (int x = 1000; x < 2000; ++x) row[x] = qRgb(240, 240, 240);
+        for (int x = 1000; x < 2000; ++x) row[x] = (x >= 1499 && x <= 1501) ? background : highlight;
     }
 
     QElapsedTimer timer;
     timer.start();
-    const QImage cannyMask = sharp.buildEdgeMaskForImage(
-        hi, EdgeSharpener::OperationMode::StrokeCanny, 50, 150, true, 5, 1.1);
-    const qint64 cannyMs = timer.elapsed();
-    qDebug() << "16MP EdgeSharpener Gaussian+Canny took" << cannyMs << "ms";
-    QVERIFY(!cannyMask.isNull());
-    QCOMPARE(cannyMask.size(), hi.size());
+    const QImage canny = sharp.buildEdgeMaskForImage(hi, Mode::StrokeCanny, 30, 85, true, 5, 1.1, 1, 6);
+    qDebug() << "16MP EdgeSharpener Gaussian+color Canny took" << timer.elapsed() << "ms";
+    QCOMPARE(canny.size(), hi.size());
+    QCOMPARE(canny.format(), QImage::Format_Grayscale8);
+    const uchar* contour = canny.constScanLine(1500);
+    QCOMPARE(int(contour[999]) + contour[1000], 255);
+    QCOMPARE(contour[1200], uchar(0));
 
-    const QImage lapMask = sharp.buildEdgeMaskForImage(
-        hi, EdgeSharpener::OperationMode::EdgeEnhance, 30, 255, true, 5, 1.1);
-    QVERIFY(!lapMask.isNull());
+    timer.restart();
+    const QImage lineArt = sharp.buildEdgeMaskForImage(hi, Mode::LineArt, 30, 85, true, 5, 1.1, 1, 6);
+    qDebug() << "16MP EdgeSharpener LineArt took" << timer.elapsed() << "ms";
+    QCOMPARE(lineArt.size(), hi.size());
+    QCOMPARE(lineArt.format(), QImage::Format_Grayscale8);
+    QCOMPARE(lineArt.constScanLine(1500)[1500], uchar(255));
+    QCOMPARE(lineArt.constScanLine(1500)[1200], uchar(0));
+
+    timer.restart();
+    const QImage lap = sharp.buildEdgeMaskForImage(hi, Mode::EdgeEnhance, 15, 255, true, 5, 1.1, 1, 6);
+    qDebug() << "16MP EdgeSharpener Gaussian+Laplacian took" << timer.elapsed() << "ms";
+    QCOMPARE(lap.size(), hi.size());
+    QCOMPARE(lap.constScanLine(1500)[1500], uchar(255));
+    QCOMPARE(lap.constScanLine(1500)[1200], uchar(0));
     sharp.clearCache();
+}
+
+void StabilityAndControlsTests::colorCannyThinsIsoluminantStep() {
+    QImage src(31, 29, QImage::Format_RGB32);
+    const QRgb red = qRgb(255, 0, 0), green = qRgb(0, 174, 0);
+    QCOMPARE(qGray(red), qGray(green));
+    for (int y = 0; y < src.height(); ++y) {
+        auto* row = reinterpret_cast<QRgb*>(src.scanLine(y));
+        for (int x = 0; x < src.width(); ++x) row[x] = x < 15 ? red : green;
+    }
+    EdgeSharpener sharp;
+    for (bool filter : {false, true}) {
+        const QImage mask = sharp.buildEdgeMaskForImage(src, EdgeSharpener::OperationMode::StrokeCanny, 30, 85, filter);
+        QVERIFY(!mask.isNull());
+        for (int y = 1; y < src.height() - 1; ++y) {
+            for (int x = 0; x < src.width(); ++x)
+                QCOMPARE(mask.constScanLine(y)[x], uchar(x == 14 ? 255 : 0));
+        }
+    }
+}
+
+void StabilityAndControlsTests::lineArtPreservesStrokeAndFiltersSpeckles() {
+    using Mode = EdgeSharpener::OperationMode;
+    QImage src(60, 48, QImage::Format_RGB32);
+    const QRgb background = qRgb(220, 210, 200), dark = qRgb(20, 190, 200);
+    src.fill(background);
+    for (int y = 5; y <= 42; ++y) {
+        for (int x = 8; x <= 10; ++x) src.setPixel(x, y, dark);
+        src.setPixel(25, y, dark);
+    }
+    // Include a diagonally touching cluster: area counts 8-connected pixels.
+    const QPoint speckles[] = {{36, 12}, {43, 17}, {44, 17}, {50, 25}, {51, 26}, {52, 27}};
+    for (const QPoint& p : speckles) src.setPixel(p, dark);
+    for (int i = 0; i < 6; ++i) src.setPixel(48 + i, 35 + i, dark);
+    const QRgb weak = qRgb(185, 210, 200);
+    src.setPixel(26, 43, weak);
+    src.setPixel(27, 44, weak);
+    src.setPixel(39, 29, weak);
+    src.setPixel(40, 30, weak);
+
+    EdgeSharpener sharp;
+    const QImage raw = sharp.buildEdgeMaskForImage(src, Mode::LineArt, 30, 85);
+    QVERIFY(!raw.isNull());
+    for (int x = 8; x <= 10; ++x) QCOMPARE(raw.constScanLine(20)[x], uchar(255));
+    for (const QPoint& p : speckles) QCOMPARE(raw.constScanLine(p.y())[p.x()], uchar(255));
+    QCOMPARE(raw.constScanLine(44)[27], uchar(255)); // Weak continuation connected diagonally to a strong stroke.
+    QCOMPARE(raw.constScanLine(30)[40], uchar(0));   // Isolated weak component has no strong seed.
+    const QImage clean = sharp.buildEdgeMaskForImage(src, Mode::LineArt, 30, 85, true, 5, 1.1, 3, 6);
+    QVERIFY(!clean.isNull());
+    const QImage painted = sharp.processEdgeOperation(src, Mode::LineArt, 30, 85, -1,
+        true, QColor(Qt::red), true, 5, 1.1, false, 1.0, 2, 3, 6);
+    QVERIFY(!painted.isNull());
+    for (const QPoint& p : speckles) QCOMPARE(clean.constScanLine(p.y())[p.x()], uchar(0));
+    for (int i = 0; i < 6; ++i) QCOMPARE(clean.constScanLine(35 + i)[48 + i], uchar(255));
+    for (int x = 23; x <= 27; ++x) {
+        const bool edge = x >= 24 && x <= 26;
+        QCOMPARE(clean.constScanLine(20)[x], uchar(edge ? 255 : 0));
+        QCOMPARE(painted.pixel(x, 20), edge ? qRgb(255, 0, 0) : background);
+    }
+}
+
+void StabilityAndControlsTests::laplacianIncludesPeakAt255() {
+    QImage src(9, 9, QImage::Format_RGB32);
+    src.fill(qRgb(0, 255, 255));
+    src.setPixel(4, 4, qRgb(255, 0, 0));
+    EdgeSharpener sharp;
+    using Mode = EdgeSharpener::OperationMode;
+    const QImage peak = sharp.buildEdgeMaskForImage(src, Mode::EdgeEnhance, 999, 255, false);
+    QVERIFY(!peak.isNull());
+    QCOMPARE(peak.constScanLine(4)[4], uchar(255));
+    QCOMPARE(peak.constScanLine(4)[3], uchar(0));
+    const QImage ring = sharp.buildEdgeMaskForImage(src, Mode::EdgeEnhance, 64, 63, false);
+    QVERIFY(!ring.isNull());
+    QCOMPARE(ring.constScanLine(4)[4], uchar(0));
+    QCOMPARE(ring.constScanLine(4)[3], uchar(255));
+    QCOMPARE(ring.constScanLine(4)[2], uchar(0));
 }
 
 void StabilityAndControlsTests::ledLayoutBoundingBoxAndGrayscale8Masks() {

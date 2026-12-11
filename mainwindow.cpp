@@ -352,16 +352,21 @@ void MainWindow::setupUI() {
 
     QButtonGroup *edgeModeGroup = new QButtonGroup(group_edgeOperation);
     edgeModeGroup->setExclusive(true);
-    radio_edgeStroke = new QRadioButton("描边");
-    radio_edgeEnhance = new QRadioButton("边缘增强");
+    radio_edgeStroke = new QRadioButton("描边 (彩色Canny)");
+    radio_edgeEnhance = new QRadioButton("边缘增强 (拉普拉斯)");
+    radio_edgeLineArt = new QRadioButton("线稿提取 (人物推荐)");
     edgeModeGroup->addButton(radio_edgeStroke);
     edgeModeGroup->addButton(radio_edgeEnhance);
+    edgeModeGroup->addButton(radio_edgeLineArt);
     radio_edgeStroke->setChecked(true); // 默认描边（Canny）
     edgeDetailLayout->addWidget(radio_edgeStroke);
     edgeDetailLayout->addWidget(radio_edgeEnhance);
+    edgeDetailLayout->addWidget(radio_edgeLineArt);
 
-    s_edgeThresh = createSlider("强边缘阈值/边缘下限阈值", 0, 255, 50, edgeDetailLayout);
-    s_edgeThreshMax = createSlider("弱边缘阈值/边缘上限阈值", 0, 255, 200, edgeDetailLayout); // 新增上限，默认值设高一些
+    s_edgeThresh = createSlider("弱边缘/下限阈值", 0, 255, Regions::DefaultEdgeLow, edgeDetailLayout);
+    s_edgeThreshMax = createSlider("强边缘/上限阈值", 0, 255, Regions::DefaultEdgeHigh, edgeDetailLayout);
+    s_edgeLineWidth = createSlider("描边线宽 (px)", 1, MaxEdgeLineWidth, DefaultEdgeLineWidth, edgeDetailLayout);
+    s_edgeDenoiseArea = createSlider("去杂点面积 (px)", 0, MaxEdgeDenoiseArea, DefaultEdgeDenoiseArea, edgeDetailLayout);
 
     // 使用金属（勾选时用金属色勾线，自动反色不可用）
     check_useMetalEdge = new QCheckBox("使用金属");
@@ -399,12 +404,11 @@ void MainWindow::setupUI() {
         updateEdgeControlState();
         updateProcess();
     });
-    connect(radio_edgeStroke, &QRadioButton::toggled, [=](bool checked){
-        if (checked) updateProcess();
-    });
-    connect(radio_edgeEnhance, &QRadioButton::toggled, [=](bool checked){
-        if (checked) updateProcess();
-    });
+    for (auto* modeButton : {radio_edgeStroke, radio_edgeEnhance, radio_edgeLineArt}) {
+        connect(modeButton, &QRadioButton::toggled, this, [this](bool checked) {
+            if (checked) updateProcess();
+        });
+    }
     connect(check_useMetalEdge, &QCheckBox::toggled, [=](bool){
         updateEdgeControlState();
         updateProcess();
@@ -940,6 +944,11 @@ QImage MainWindow::renderOriginForSize(const QSize& targetSize) {
     return m_cachedRenderOrigin;
 }
 
+EdgeSharpener::OperationMode MainWindow::edgeOperationMode() const {
+    if (radio_edgeLineArt->isChecked()) return EdgeSharpener::OperationMode::LineArt;
+    return radio_edgeEnhance->isChecked() ? EdgeSharpener::OperationMode::EdgeEnhance : EdgeSharpener::OperationMode::StrokeCanny;
+}
+
 void MainWindow::renderAtSize(const QSize& targetSize, quint64 generation, bool authoritative) {
     if (m_origin.isNull() || !targetSize.isValid() || targetSize.isEmpty()) {
         return;
@@ -972,17 +981,10 @@ void MainWindow::renderAtSize(const QSize& targetSize, quint64 generation, bool 
     bool useMetalEdge = (check_useMetalEdge && check_useMetalEdge->isChecked());
     QColor metalEdgeColor = m_imageProcessor.getMetalRenderColor(finishType);
 
-    // 应用边缘操作（边缘增强 / 描边Canny）——
-    // 若使用金属勾线（useMetalEdge == true），不要在源图上直接绘制（以免被后续的像素分类覆盖），
-    // 改为在生成的合成图像上再绘制。否则保持原有行为（在源图上绘制，影响各层）。
-    EdgeSharpener::OperationMode edgeMode =
-        (radio_edgeStroke && radio_edgeStroke->isChecked())
-            ? EdgeSharpener::OperationMode::StrokeCanny
-            : EdgeSharpener::OperationMode::EdgeEnhance;
-
-    // 当不使用金属勾线时，不应把边缘直接绘制回本阶段输入图，
-    // 否则会被 ImageProcessor 的像素分类放大/改变导致线变粗或误判。
-    // edgeMask 基于当前阶段输入生成，用于在分类后覆盖为丝印。
+    const auto edgeMode = edgeOperationMode();
+    const int edgeLineWidth = qMax(1, qRound(s_edgeLineWidth->value() * renderScale));
+    const int denoiseArea = s_edgeDenoiseArea->value();
+    const int edgeDenoiseArea = denoiseArea ? qMax(1, qRound(denoiseArea * renderScale * renderScale)) : 0;
 
     int goldThresh = s_gold->value();
     int silkThresh = s_silk->value();
@@ -1055,7 +1057,8 @@ void MainWindow::renderAtSize(const QSize& targetSize, quint64 generation, bool 
         // 完整图像上下文计算边缘，仅限制写入归属，避免区域边界产生假轮廓。
         for (auto group = groups.constBegin(); group != groups.constEnd(); ++group) {
             const QImage edgeMask = m_edgeSharpener.buildEdgeMaskForImage(renderOrigin, edgeMode,
-                group.key().first, group.key().second, m_edgePrefilterEnabled, m_edgePrefilterKernelSize, m_edgePrefilterSigma);
+                group.key().first, group.key().second, m_edgePrefilterEnabled, m_edgePrefilterKernelSize, m_edgePrefilterSigma,
+                edgeLineWidth, edgeDenoiseArea);
             if (edgeMask.isNull()) continue;
             const bool singleOwner = (group.value().size() == 1);
             const quint32 onlyOwner = singleOwner ? *group.value().constBegin() : 0;
@@ -1301,7 +1304,7 @@ void MainWindow::openFilterPreprocessDialog() {
 
     QVBoxLayout *layout = new QVBoxLayout(&dlg);
 
-    QCheckBox *enableCheck = new QCheckBox("是否开启图片预滤波（会消除噪点和部分细节）");
+    QCheckBox *enableCheck = new QCheckBox("预滤波（仅用于彩色 Canny 和拉普拉斯，减少噪点与部分细节）");
     enableCheck->setChecked(m_edgePrefilterEnabled);
     layout->addWidget(enableCheck);
 
@@ -1958,9 +1961,15 @@ QJsonObject MainWindow::projectArgs() const {
     controls["bareSubstrateColorSimilarity"] = s_bareSubstrateColorSimilarity ? s_bareSubstrateColorSimilarity->value() : 0;
 
     controls["edgeEnable"] = check_edgeEnable ? check_edgeEnable->isChecked() : false;
-    controls["edgeMode"] = (radio_edgeStroke && radio_edgeStroke->isChecked()) ? "stroke" : "enhance";
+    switch (edgeOperationMode()) {
+    case EdgeSharpener::OperationMode::StrokeCanny: controls["edgeMode"] = "stroke"; break;
+    case EdgeSharpener::OperationMode::EdgeEnhance: controls["edgeMode"] = "enhance"; break;
+    case EdgeSharpener::OperationMode::LineArt: controls["edgeMode"] = "lineart"; break;
+    }
     controls["edgeThreshMin"] = s_edgeThresh ? s_edgeThresh->value() : 0;
     controls["edgeThreshMax"] = s_edgeThreshMax ? s_edgeThreshMax->value() : 0;
+    controls["edgeLineWidth"] = s_edgeLineWidth->value();
+    controls["edgeDenoiseArea"] = s_edgeDenoiseArea->value();
     controls["autoInvert"] = s_autoInvert ? s_autoInvert->value() : 0;
     controls["useMetalEdge"] = check_useMetalEdge ? check_useMetalEdge->isChecked() : false;
     controls["exposeMetalEdge"] = check_exposeMetalEdge ? check_exposeMetalEdge->isChecked() : true;
@@ -2082,22 +2091,23 @@ void MainWindow::applyProjectArgs(const QJsonObject& root, const QVector<Regions
     setSlider(s_bareSubstrateGrayB, controls.value("bareSubstrateGrayB").toInt(s_bareSubstrateGrayB ? s_bareSubstrateGrayB->value() : 0));
     setSlider(s_bareSubstrateColorSimilarity, controls.value("bareSubstrateColorSimilarity").toInt(s_bareSubstrateColorSimilarity ? s_bareSubstrateColorSimilarity->value() : 0));
 
-    setCheck(check_edgeEnable, controls.value("edgeEnable").toBool(check_edgeEnable ? check_edgeEnable->isChecked() : false));
+    setCheck(check_edgeEnable, controls.value("edgeEnable").toBool(false));
     const QString edgeMode = controls.value("edgeMode").toString(QStringLiteral("stroke"));
-    setRadio(radio_edgeStroke, edgeMode == "stroke");
-    setRadio(radio_edgeEnhance, edgeMode != "stroke");
-    setSlider(s_edgeThresh, controls.value("edgeThreshMin").toInt(s_edgeThresh ? s_edgeThresh->value() : 0));
-    setSlider(s_edgeThreshMax, controls.value("edgeThreshMax").toInt(s_edgeThreshMax ? s_edgeThreshMax->value() : 0));
-    setSlider(s_autoInvert, controls.value("autoInvert").toInt(s_autoInvert ? s_autoInvert->value() : 0));
-    setCheck(check_useMetalEdge, controls.value("useMetalEdge").toBool(check_useMetalEdge ? check_useMetalEdge->isChecked() : false));
-    setCheck(check_exposeMetalEdge, controls.value("exposeMetalEdge").toBool(check_exposeMetalEdge ? check_exposeMetalEdge->isChecked() : true));
+    setRadio(edgeMode == "lineart" ? radio_edgeLineArt : edgeMode == "enhance" ? radio_edgeEnhance : radio_edgeStroke, true);
+    setSlider(s_edgeThresh, controls.value("edgeThreshMin").toInt(Regions::DefaultEdgeLow));
+    setSlider(s_edgeThreshMax, controls.value("edgeThreshMax").toInt(Regions::DefaultEdgeHigh));
+    setSlider(s_edgeLineWidth, controls.value("edgeLineWidth").toInt(DefaultEdgeLineWidth));
+    setSlider(s_edgeDenoiseArea, controls.value("edgeDenoiseArea").toInt(DefaultEdgeDenoiseArea));
+    setSlider(s_autoInvert, controls.value("autoInvert").toInt(10));
+    setCheck(check_useMetalEdge, controls.value("useMetalEdge").toBool(false));
+    setCheck(check_exposeMetalEdge, controls.value("exposeMetalEdge").toBool(true));
 
-    m_edgePrefilterEnabled = experimental.value("edgePrefilterEnabled").toBool(m_edgePrefilterEnabled);
-    m_edgePrefilterKernelSize = experimental.value("edgePrefilterKernelSize").toInt(m_edgePrefilterKernelSize);
-    m_edgePrefilterSigma = experimental.value("edgePrefilterSigma").toDouble(m_edgePrefilterSigma);
-    m_dpEnabled = experimental.value("dpEnabled").toBool(m_dpEnabled);
-    m_dpTolerance = experimental.value("dpTolerance").toDouble(m_dpTolerance);
-    m_dpLineWidth = experimental.value("dpLineWidth").toInt(m_dpLineWidth);
+    m_edgePrefilterEnabled = experimental.value("edgePrefilterEnabled").toBool(true);
+    m_edgePrefilterKernelSize = experimental.value("edgePrefilterKernelSize").toInt(5);
+    m_edgePrefilterSigma = experimental.value("edgePrefilterSigma").toDouble(1.1);
+    m_dpEnabled = experimental.value("dpEnabled").toBool(false);
+    m_dpTolerance = experimental.value("dpTolerance").toDouble(1.0);
+    m_dpLineWidth = experimental.value("dpLineWidth").toInt(2);
 
     m_ledStrips.clear();
     const QJsonArray strips = root.value("ledStrips").toArray();

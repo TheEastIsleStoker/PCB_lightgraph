@@ -3,12 +3,32 @@
 
 #include <QImage>
 #include <QVector>
+#include <array>
 
-// Apply separable Gaussian blur to srcImage with given odd kernel size (3..7) and sigma
-QImage applyGaussianBlur(const QImage& srcImage, int kernelSize, double sigma);
+namespace EdgeRgb {
+// 21-bit lanes: no carries between channels in either Gaussian or box sums.
+inline quint64 pack(QRgb pixel) {
+    return (pixel & 0xffu) | (quint64(pixel & 0xff00u) << 13) | (quint64(pixel & 0xff0000u) << 26);
+}
 
-// Fast single-channel grayscale separable Gaussian blur directly into outGray (size w*h).
-// Returns false on invalid input or memory allocation failure.
-bool applyGaussianBlurGray(const QImage& srcImage, int kernelSize, double sigma, QVector<quint8>& outGray);
+// The image must be RGB32 or ARGB32. Request rows in increasing order; the
+// latest three returned rows stay valid until the next row is requested.
+class GaussianRows {
+public:
+    GaussianRows(const QImage& source, bool enabled, int kernelSize, double sigma);
+    const QRgb* row(int y);
+
+private:
+    template<int Radius> const QRgb* nextRow(int y);
+    template<int Radius> void horizontal(int y);
+
+    const QImage& m_source;
+    int m_radius = 0;
+    int m_lastHorizontal = -1;
+    std::array<int, 4> m_weights{{0}};
+    QVector<QRgb> m_horizontal;
+    QVector<QRgb> m_output;
+};
+}
 
 #endif // GAUSSIAN_BLUR_H
