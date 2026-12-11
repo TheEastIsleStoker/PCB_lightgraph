@@ -59,6 +59,7 @@ SOURCES += \
         regionmodel.cpp \
         regionselection.cpp \
         regionslider.cpp \
+        parametercontrol.cpp \
         mainwindowregions.cpp
 
 HEADERS += \
@@ -74,7 +75,8 @@ HEADERS += \
         progressiverenderutils.h \
         regionmodel.h \
         regionselection.h \
-        regionslider.h
+        regionslider.h \
+        parametercontrol.h
 
 FORMS += \
         mainwindow.ui

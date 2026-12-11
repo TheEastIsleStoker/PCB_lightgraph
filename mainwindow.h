@@ -52,6 +52,7 @@ protected:
 private slots:
     void loadAndProcess();
     void updateProcess();
+    void scheduleProgressiveProcess(int refineDelayMs = 120);
     void exportLayers();
     void saveProject();
     void importProject();
@@ -104,6 +105,8 @@ private:
     float distanceToSegment(QPoint p, QPoint v, QPoint w);
     void updateCompositePreview(const QImage& img);
     void updateLayerPreview(QLabel* label, const QImage& img, PreviewState& state);
+    void updateVisibleLayerPreviews();
+    void releaseHeavyCaches();
     bool mapLabelToImage(const QPoint& labelPos, QPoint& imgPos) const;
     void clampPreviewPan();
     void clampPreviewPan(QLabel* label, const QImage& img, PreviewState& state);
@@ -220,11 +223,13 @@ private:
     QTimer *m_tempReloadTimer = nullptr;
     qint64 m_tempImageMTimeMs = -1;
     qint64 m_tempImageSize = -1;
+    int m_tempReloadFailCount = 0;
 
     // 可折叠分组框：标题点击展开/收起（带动画）
     QMap<QGroupBox*, QWidget*> m_collapsibleGroups;       // 组框 -> 内容容器
     QMap<QGroupBox*, QCheckBox*> m_groupToggleCheckbox;   // 组框 -> 主开关（标题点击等价于点开关）
     QMap<QWidget*, QPropertyAnimation*> m_collapseAnims;  // 进行中的折叠动画
+    QMap<QWidget*, bool> m_collapseTargets;               // 记录每个容器的目标展开态，防止快速反切动画卡死
     QMenu *m_scaleMenu = nullptr;                         // 界面缩放菜单（重置设置后同步勾选态）
 
     // 子模块实例

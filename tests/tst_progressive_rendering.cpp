@@ -17,6 +17,7 @@ private slots:
     void smallAndMediumImagesReleaseDirectlyToFullSize();
     void invalidatedGenerationDoesNotContinue();
     void invalidationExposesCurrentGeneration();
+    void scheduleProgressiveUpdateHandlesSmallAndLargeImages();
 };
 
 void ProgressiveRenderingTests::adaptivePreviewSizesRespectPixelBudgets() {
@@ -178,6 +179,38 @@ void ProgressiveRenderingTests::invalidationExposesCurrentGeneration() {
     // 主窗口需要用同一代次判断全分辨率结果是否仍可用于导出。
     const quint64 generation = controller.invalidate();
     QCOMPARE(controller.currentGeneration(), generation);
+}
+
+void ProgressiveRenderingTests::scheduleProgressiveUpdateHandlesSmallAndLargeImages() {
+    // 小图直接输出权威全分辨率结果，不经历多余降采样阶段。
+    {
+        ProgressiveRenderController controller;
+        QSignalSpy spy(&controller, SIGNAL(renderRequested(QSize,quint64,bool)));
+        controller.scheduleProgressiveUpdate(QSize(400, 300), 40);
+        QCOMPARE(spy.count(), 1);
+        QCOMPARE(spy.at(0).at(0).toSize(), QSize(400, 300));
+        QCOMPARE(spy.at(0).at(2).toBool(), true);
+    }
+
+    // 大图先立即输出快速预览，停顿后再渐进细化至全分辨率。
+    {
+        ProgressiveRenderController controller;
+        QSignalSpy spy(&controller, SIGNAL(renderRequested(QSize,quint64,bool)));
+        controller.scheduleProgressiveUpdate(QSize(3840, 2160), 30);
+        QCOMPARE(spy.count(), 1);
+        QCOMPARE(spy.at(0).at(0).toSize(), QSize(596, 335));
+        QCOMPARE(spy.at(0).at(2).toBool(), false);
+
+        QTRY_COMPARE_WITH_TIMEOUT(spy.count(), 2, 200);
+        QCOMPARE(spy.at(1).at(0).toSize(), QSize(1333, 750));
+        QCOMPARE(spy.at(1).at(2).toBool(), false);
+
+        const quint64 gen = spy.at(1).at(1).toULongLong();
+        controller.renderFinished(gen);
+        QTRY_COMPARE_WITH_TIMEOUT(spy.count(), 3, 200);
+        QCOMPARE(spy.at(2).at(0).toSize(), QSize(3840, 2160));
+        QCOMPARE(spy.at(2).at(2).toBool(), true);
+    }
 }
 
 // 调度器依赖 Qt 事件循环驱动计时器，因此测试使用无界面的 QCoreApplication 入口。

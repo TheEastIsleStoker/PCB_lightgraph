@@ -1,5 +1,6 @@
 #include "mainwindow.h"
 #include "regionslider.h"
+#include "parametercontrol.h"
 #include <QVBoxLayout>
 #include <QGridLayout>
 #include <QListWidget>
@@ -69,10 +70,10 @@ Parameters MainWindow::globalRegionParameters() const {
 }
 void MainWindow::setGlobalRegionParameters(const Parameters& values) {
     for (int p = 0; p < ParameterCount; ++p) {
+        if (!m_globalRegionSliders[p]) continue;
         QSignalBlocker blocker(m_globalRegionSliders[p]);
         m_globalRegionSliders[p]->setValue(values[p]);
-        if (QLabel* label = m_globalRegionSliders[p]->property("valueLabel").value<QLabel*>())
-            label->setText(QStringLiteral("%1: %2").arg(title(p)).arg(values[p]));
+        ParameterControlBinder::syncFromSlider(m_globalRegionSliders[p]);
     }
     m_knownGlobals = values;
 }
@@ -103,20 +104,19 @@ void MainWindow::setupRegionUI(QVBoxLayout* layout) {
     inner->addWidget(m_regionToolCombo);
     m_regionBrushControls = new QWidget;
     auto brushLayout = new QVBoxLayout(m_regionBrushControls); brushLayout->setContentsMargins(0, 0, 0, 0);
-    auto brushLabel = new QLabel;
     m_regionBrushSize = new QSlider(Qt::Horizontal); m_regionBrushSize->setRange(1, 160); m_regionBrushSize->setValue(24);
-    auto updateBrush = [this, brushLabel]() { brushLabel->setText(QStringLiteral("画笔粗细: %1").arg(m_regionBrushSize->value())); };
-    connect(m_regionBrushSize, &QSlider::valueChanged, this, updateBrush); updateBrush();
-    brushLayout->addWidget(brushLabel); brushLayout->addWidget(m_regionBrushSize); inner->addWidget(m_regionBrushControls);
+    m_regionBrushSize->setObjectName(QStringLiteral("regionBrushSize"));
+    ParameterControlBinder::attach(QStringLiteral("画笔粗细"), m_regionBrushSize, brushLayout);
+    inner->addWidget(m_regionBrushControls);
     m_regionWandControls = new QWidget;
     auto wandLayout = new QVBoxLayout(m_regionWandControls); wandLayout->setContentsMargins(0, 0, 0, 0);
-    auto toleranceLabel = new QLabel;
     m_wandTolerance = new QSlider(Qt::Horizontal); m_wandTolerance->setRange(0, 100); m_wandTolerance->setValue(15);
-    auto updateTolerance = [this, toleranceLabel]() { cancelRegionGesture(); toleranceLabel->setText(QStringLiteral("容差: %1").arg(m_wandTolerance->value())); };
-    connect(m_wandTolerance, &QSlider::valueChanged, this, updateTolerance); updateTolerance();
+    m_wandTolerance->setObjectName(QStringLiteral("wandTolerance"));
+    ParameterControlBinder::attach(QStringLiteral("容差"), m_wandTolerance, wandLayout);
+    connect(m_wandTolerance, &QSlider::valueChanged, this, [this]() { cancelRegionGesture(); });
     m_wandGlobal = new QCheckBox(QStringLiteral("全图同色"));
     connect(m_wandGlobal, &QCheckBox::toggled, this, [this]() { cancelRegionGesture(); });
-    wandLayout->addWidget(toleranceLabel); wandLayout->addWidget(m_wandTolerance); wandLayout->addWidget(m_wandGlobal);
+    wandLayout->addWidget(m_wandGlobal);
     inner->addWidget(m_regionWandControls);
     m_regionOperation = new QComboBox;
     m_regionOperation->addItems({QStringLiteral("新增区域"), QStringLiteral("增选"), QStringLiteral("减选")});
@@ -188,20 +188,38 @@ void MainWindow::setupRegionUI(QVBoxLayout* layout) {
     m_localRegionGroup->installEventFilter(this);
     for (int p = 0; p < ParameterCount; ++p) {
         auto container = new QWidget; auto rowLayout = new QVBoxLayout(container); rowLayout->setContentsMargins(0, 0, 0, 0);
-        auto label = new QLabel; label->setWordWrap(true); auto slider = new RegionSlider; slider->setRange(0, maximum(p));
-        slider->setObjectName("local_" + key(p)); rowLayout->addWidget(label); rowLayout->addWidget(slider);
-        slider->setProperty("valueLabel", QVariant::fromValue(label));
+        auto slider = new RegionSlider; slider->setRange(0, maximum(p));
+        slider->setObjectName("local_" + key(p));
+        ParameterControlBinder::Options opts;
+        opts.onStepBegin = [this](QSlider* s) {
+            beginRegionSlider(s);
+            if (!m_origin.isNull()) m_progressiveRenderController.sliderPressed(m_origin.size());
+        };
+        opts.onStepEnd = [this](QSlider* s) {
+            endRegionSlider(s);
+            if (!m_origin.isNull()) m_progressiveRenderController.sliderReleased(m_origin.size());
+        };
+        ParameterControlBinder::attach(title(p), slider, rowLayout, opts);
         m_localRegionRows[p] = container; m_localRegionSliders[p] = slider; localLayout->addWidget(container);
-        connect(slider, &QSlider::sliderPressed, this, [this, slider]() { beginRegionSlider(slider); });
-        connect(slider, &QSlider::sliderReleased, this, [this, slider]() { endRegionSlider(slider); });
+        connect(slider, &QSlider::sliderPressed, this, [this, slider]() {
+            beginRegionSlider(slider);
+            if (!m_origin.isNull()) m_progressiveRenderController.sliderPressed(m_origin.size());
+        });
+        connect(slider, &QSlider::sliderReleased, this, [this, slider]() {
+            endRegionSlider(slider);
+            if (!m_origin.isNull()) m_progressiveRenderController.sliderReleased(m_origin.size());
+        });
         connect(slider, &QSlider::valueChanged, this, [this, p, slider](int value) {
             if (!m_regions.current() || m_isApplyingArgs) return;
             cancelRegionGesture(); const Snapshot before = m_regions.snapshot(globalRegionParameters());
             m_regions.current()->offsets[p] = value - m_globalRegionSliders[p]->value();
             ++m_regions.revision;
-            if (!slider->isSliderDown()) m_regions.record(before, globalRegionParameters());
+            const bool interacting = ParameterControlBinder::isInteracting(slider);
+            if (!interacting) m_regions.record(before, globalRegionParameters());
             refreshRegionUI();
-            if (slider->isSliderDown()) m_progressiveRenderController.sliderValueChanged(m_origin.size()); else updateProcess();
+            if (m_origin.isNull()) updateProcess();
+            else if (interacting) m_progressiveRenderController.sliderValueChanged(m_origin.size());
+            else scheduleProgressiveProcess();
         });
     }
     layout->insertWidget(3, m_localRegionGroup);
@@ -213,12 +231,38 @@ void MainWindow::setupRegionUI(QVBoxLayout* layout) {
 }
 void MainWindow::refreshRegionUI() {
     if (!m_regionUIReady) return;
-    QSignalBlocker listBlocker(m_regionList); m_regionList->clear();
-    auto add = [this](quint32 id, const QString& name) {
-        auto item = new QListWidgetItem(name, m_regionList); item->setToolTip(name); item->setData(Qt::UserRole, id);
-        if (id == m_regions.selected) m_regionList->setCurrentItem(item);
-    };
-    add(0, QStringLiteral("全局")); for (const Region& r : m_regions.items) add(r.id, r.name);
+    {
+        QSignalBlocker listBlocker(m_regionList);
+        // 仅在区域列表结构或名称发生变化时才重建列表项，避免拖动滑块时频繁清空重建导致滚动跳动
+        bool listMatches = (m_regionList->count() == m_regions.items.size() + 1)
+            && m_regionList->item(0)->data(Qt::UserRole).toUInt() == 0;
+        if (listMatches) {
+            for (int i = 0; i < m_regions.items.size(); ++i) {
+                QListWidgetItem* item = m_regionList->item(i + 1);
+                if (item->data(Qt::UserRole).toUInt() != m_regions.items[i].id
+                    || item->text() != m_regions.items[i].name) {
+                    listMatches = false;
+                    break;
+                }
+            }
+        }
+        if (!listMatches) {
+            m_regionList->clear();
+            auto add = [this](quint32 id, const QString& name) {
+                auto item = new QListWidgetItem(name, m_regionList); item->setToolTip(name); item->setData(Qt::UserRole, id);
+                if (id == m_regions.selected) m_regionList->setCurrentItem(item);
+            };
+            add(0, QStringLiteral("全局")); for (const Region& r : m_regions.items) add(r.id, r.name);
+        } else {
+            for (int i = 0; i < m_regionList->count(); ++i) {
+                QListWidgetItem* item = m_regionList->item(i);
+                if (item->data(Qt::UserRole).toUInt() == m_regions.selected) {
+                    if (m_regionList->currentItem() != item) m_regionList->setCurrentItem(item);
+                    break;
+                }
+            }
+        }
+    }
     const Region* selected = m_regions.current(); const bool image = !m_origin.isNull();
     m_localRegionGroup->setVisible(selected != nullptr);
     if (selected) {
@@ -229,9 +273,13 @@ void MainWindow::refreshRegionUI() {
     const Parameters globals = globalRegionParameters();
     for (int p = 0; p < ParameterCount; ++p) {
         if (selected) {
-            QSignalBlocker sliderBlocker(m_localRegionSliders[p]); const int value = effective(globals, *selected)[p];
-            m_localRegionSliders[p]->setValue(value); m_localRegionSliders[p]->setBaseline(globals[p]);
-            m_localRegionSliders[p]->property("valueLabel").value<QLabel*>()->setText(QStringLiteral("%1: %2").arg(title(p)).arg(value));
+            const int value = effective(globals, *selected)[p];
+            if (!ParameterControlBinder::isInteracting(m_localRegionSliders[p])) {
+                QSignalBlocker sliderBlocker(m_localRegionSliders[p]);
+                m_localRegionSliders[p]->setValue(value);
+            }
+            m_localRegionSliders[p]->setBaseline(globals[p]);
+            ParameterControlBinder::syncFromSlider(m_localRegionSliders[p]);
         }
         bool show = true;
         if (p >= BareMin && p <= BareSimilarity) show = check_bareSubstrateEnable->isChecked() &&
@@ -256,20 +304,19 @@ void MainWindow::beginRegionSlider(QSlider* slider) {
     for (int p = 0; p < ParameterCount; ++p) if (slider == m_globalRegionSliders[p] || slider == m_localRegionSliders[p]) regional = true;
     if (!regional) return;
     cancelRegionGesture(); m_sliderBefore.reset(new Snapshot(m_regions.snapshot(globalRegionParameters()))); m_historySlider = slider;
-    if (!m_origin.isNull()) m_progressiveRenderController.sliderPressed(m_origin.size());
 }
 void MainWindow::endRegionSlider(QSlider* slider) {
     if (m_historySlider != slider || !m_sliderBefore) return;
     m_regions.record(*m_sliderBefore, globalRegionParameters()); m_sliderBefore.reset(); m_historySlider.clear();
     m_knownGlobals = globalRegionParameters(); refreshRegionUI();
-    if (!m_origin.isNull()) m_progressiveRenderController.sliderReleased(m_origin.size());
 }
 void MainWindow::trackGlobalRegionSlider(QSlider* slider) {
     if (!m_regionUIReady || m_isApplyingArgs) return;
     bool tracked = false; for (QSlider* s : m_globalRegionSliders) if (s == slider) tracked = true;
     if (!tracked) return;
     cancelRegionGesture();
-    if (!slider->isSliderDown()) {
+    ++m_regions.revision;
+    if (!ParameterControlBinder::isInteracting(slider)) {
         Snapshot before = m_regions.snapshot(m_knownGlobals); m_regions.record(before, globalRegionParameters());
     }
     m_knownGlobals = globalRegionParameters(); refreshRegionUI();
@@ -406,7 +453,8 @@ bool MainWindow::handleRegionEvent(QLabel* label, QEvent* event) {
                 QPointF point;
                 if (regionPoint(label, mouse->pos(), point)) {
                     const auto& owners = m_regions.owners(m_origin.size());
-                    selectRegion(owners[int(point.y()) * m_origin.width() + int(point.x())]);
+                    const qint64 idx = static_cast<qint64>(int(point.y())) * m_origin.width() + int(point.x());
+                    if (idx >= 0 && idx < owners.size()) selectRegion(owners[static_cast<int>(idx)]);
                 }
             }
             cancelRegionGesture(); refreshRegionUI(); refreshRegionPreviews(); return true;
@@ -442,9 +490,12 @@ void MainWindow::paintRegionOverlay(QPainter& painter, const QRectF& target) {
         raster.scale(target.width() / m_origin.width(), target.height() / m_origin.height());
         raster.fillPath(m_gesturePath, Qt::white);
     }
-    QImage overlay(visible.size(), QImage::Format_ARGB32_Premultiplied); overlay.fill(Qt::transparent);
+    QImage overlay(visible.size(), QImage::Format_ARGB32_Premultiplied);
+    if (overlay.isNull()) return;
+    overlay.fill(Qt::transparent);
     const QVector<quint32>* owners = m_regions.items.isEmpty() ? nullptr : &m_regions.owners(m_origin.size());
     const int width = m_origin.width(), height = m_origin.height();
+    if (owners && static_cast<qint64>(owners->size()) < static_cast<qint64>(width) * height) owners = nullptr;
     for (int y = 0; y < visible.height(); ++y) {
         auto row = reinterpret_cast<QRgb*>(overlay.scanLine(y));
         const QRgb* liveRow = live.isNull() ? nullptr : reinterpret_cast<const QRgb*>(live.constScanLine(y));

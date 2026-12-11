@@ -1,5 +1,8 @@
 #include "mainwindow.h"
 #include "progressiverenderutils.h"
+#include "parametercontrol.h"
+#include <QActionGroup>
+#include <QToolButton>
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QGridLayout>
@@ -142,7 +145,7 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
     connect(m_tempReloadTimer, &QTimer::timeout, this, &MainWindow::checkTempImageUpdated);
     m_tempReloadTimer->start(1200);
 
-    setWindowTitle("PCB_lightgraphv1.5.1");
+    setWindowTitle("PCB_lightgraph v1.6.0");
     // 运行时窗口图标：使用随程序打包的圆角 logo（多尺寸 ICO 资源）
     setWindowIcon(QIcon(QStringLiteral(":/icons/logo.ico")));
 
@@ -499,9 +502,12 @@ void MainWindow::setupUI() {
     mainLayout->addWidget(ctrlScroll, 1);
     mainLayout->addWidget(rightPanel, 3);
 
-    // 切换展开时直接显示/隐藏右侧面板（带横向展开动画）
-    connect(check_expandPreviews, &QCheckBox::toggled, [=](bool checked){
+    // 切换展开时直接显示/隐藏右侧面板（带横向展开动画）；展开后补绘此前跳过的隐藏预览
+    connect(check_expandPreviews, &QCheckBox::toggled, this, [this, rightPanel](bool checked){
         toggleContent(rightPanel, checked, true);
+        if (checked) {
+            QTimer::singleShot(0, this, [this]() { updateVisibleLayerPreviews(); });
+        }
     });
 
     setCentralWidget(central);
@@ -532,11 +538,14 @@ void MainWindow::setupUI() {
     // 界面缩放：按比例缩放全局字体（立即生效、无需重启），
     // 防止小屏幕/高分屏下界面显示不全；选择会持久化，下次启动自动应用。
     m_scaleMenu = optionMenu->addMenu("界面缩放");
+    QActionGroup *scaleGroup = new QActionGroup(m_scaleMenu);
+    scaleGroup->setExclusive(true);
     const double currentScale = QSettings().value(QStringLiteral("ui/scale"), 1.0).toDouble();
     const double scales[] = {0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5};
     for (double s : scales) {
         QAction *act = m_scaleMenu->addAction(QStringLiteral("%1%").arg(qRound(s * 100)));
         act->setCheckable(true);
+        act->setActionGroup(scaleGroup);
         act->setChecked(qFuzzyCompare(s, currentScale));
         connect(act, &QAction::triggered, this, [s]() {
             QSettings().setValue(QStringLiteral("ui/scale"), s);
@@ -560,30 +569,51 @@ void MainWindow::setupUI() {
 void MainWindow::toggleContent(QWidget *content, bool expand, bool horizontal) {
     if (!content) return;
 
-    // 取消进行中的动画，避免新旧动画竞争（如快速连点）
+    const bool hasAnim = m_collapseAnims.contains(content);
+    const bool alreadySettled = !hasAnim && (
+        expand
+            ? (content->isVisible() && (horizontal ? content->maximumWidth() > 0 : content->maximumHeight() > 0))
+            : (content->isHidden() && (horizontal ? content->maximumWidth() == 0 : content->maximumHeight() == 0))
+    );
+    if (alreadySettled) {
+        m_collapseTargets.insert(content, expand);
+        return;
+    }
+
+    // 取消进行中的动画并从当前实际尺寸平滑反向过渡，避免快速连点导致面板卡在半开状态
     if (QPropertyAnimation *old = m_collapseAnims.value(content, nullptr)) {
         old->stop();
         m_collapseAnims.remove(content);
         old->deleteLater();
     }
 
+    m_collapseTargets.insert(content, expand);
     const QByteArray propName = horizontal ? "maximumWidth" : "maximumHeight";
     const int targetSize = horizontal ? content->sizeHint().width() : content->sizeHint().height();
 
     if (expand) {
-        // 已展开（或正在展开）则无需处理
-        if (content->isVisible() && content->maximumWidth() != 0 && content->maximumHeight() != 0) return;
-        if (horizontal) { content->setMaximumWidth(0); content->setMinimumWidth(0); }
-        else { content->setMaximumHeight(0); }
+        const int startSize = content->isVisible()
+            ? qMax(0, horizontal ? content->width() : content->height())
+            : 0;
+        if (horizontal) {
+            content->setMinimumWidth(0);
+            content->setMaximumWidth(startSize);
+        } else {
+            content->setMaximumHeight(startSize);
+        }
         content->show();
+        if (targetSize <= startSize) {
+            if (horizontal) content->setMaximumWidth(QWIDGETSIZE_MAX);
+            else content->setMaximumHeight(QWIDGETSIZE_MAX);
+            return;
+        }
         QPropertyAnimation *anim = new QPropertyAnimation(content, propName, this);
         anim->setDuration(180);
         anim->setEasingCurve(QEasingCurve::InOutCubic);
-        anim->setStartValue(0);
+        anim->setStartValue(startSize);
         anim->setEndValue(targetSize);
-        connect(anim, &QPropertyAnimation::finished, this, [this, content, anim, horizontal, targetSize]() {
-            // 横向面板保持展开宽度（有 stretch 参与布局，复位会跳变）；纵向复位上限避免内容变化被裁剪
-            if (horizontal) content->setMaximumWidth(targetSize);
+        connect(anim, &QPropertyAnimation::finished, this, [this, content, anim, horizontal]() {
+            if (horizontal) content->setMaximumWidth(QWIDGETSIZE_MAX);
             else content->setMaximumHeight(QWIDGETSIZE_MAX);
             m_collapseAnims.remove(content);
             anim->deleteLater();
@@ -591,9 +621,15 @@ void MainWindow::toggleContent(QWidget *content, bool expand, bool horizontal) {
         m_collapseAnims.insert(content, anim);
         anim->start();
     } else {
-        if (content->isHidden()) return; // 已收起
-        const int startSize = horizontal ? content->width() : content->height();
-        if (startSize <= 0) return;
+        const int startSize = content->isVisible()
+            ? qMax(0, horizontal ? content->width() : content->height())
+            : 0;
+        if (startSize <= 0) {
+            if (horizontal) content->setMaximumWidth(0);
+            else content->setMaximumHeight(0);
+            content->hide();
+            return;
+        }
         QPropertyAnimation *anim = new QPropertyAnimation(content, propName, this);
         anim->setDuration(180);
         anim->setEasingCurve(QEasingCurve::InOutCubic);
@@ -756,6 +792,10 @@ void MainWindow::resetAllSettings() {
         QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
     if (ret != QMessageBox::Yes) return;
 
+    cancelRegionGesture();
+    m_sliderBefore.reset();
+    m_historySlider.clear();
+
     // 清空 QSettings 全部键（界面缩放 / 自定义色值）
     QSettings s;
     s.remove(QString());
@@ -793,25 +833,36 @@ void MainWindow::resetAllSettings() {
 }
 
 QSlider* MainWindow::createSlider(QString title, int min, int max, int def, QVBoxLayout* layout) {
-    QLabel *lbl = new QLabel(QString("%1: %2").arg(title).arg(def));
-    lbl->setWordWrap(true);
     QSlider* s = new QSlider(Qt::Horizontal);
-    s->setProperty("valueLabel", QVariant::fromValue(lbl));
     s->setRange(min, max);
     s->setValue(def);
-    layout->addWidget(lbl);
-    layout->addWidget(s);
-    connect(s, &QSlider::valueChanged, [=](int v){
-        lbl->setText(QString("%1: %2").arg(title).arg(v));
+
+    ParameterControlBinder::Options opts;
+    opts.onStepBegin = [this](QSlider* slider) {
+        beginRegionSlider(slider);
+        if (!m_origin.isNull()) {
+            m_progressiveRenderController.sliderPressed(m_origin.size());
+        }
+    };
+    opts.onStepEnd = [this](QSlider* slider) {
+        endRegionSlider(slider);
+        if (!m_origin.isNull()) {
+            m_progressiveRenderController.sliderReleased(m_origin.size());
+        }
+    };
+    ParameterControlBinder::attach(title, s, layout, opts);
+
+    connect(s, &QSlider::valueChanged, this, [this, s](int){
         if (m_isApplyingArgs) return;
         trackGlobalRegionSlider(s);
         if (m_origin.isNull()) {
             updateProcess();
-        } else if (s->isSliderDown()) {
-            // 鼠标拖动时只提交合并后的自适应预览；键盘等离散修改仍直接得到完整结果。
+        } else if (ParameterControlBinder::isInteracting(s)) {
+            // 鼠标拖动或长按 -/+ 时提交节流后的自适应预览，松手后细化至全分辨率。
             m_progressiveRenderController.sliderValueChanged(m_origin.size());
         } else {
-            updateProcess();
+            // 手动输入/键盘离散微调：小图立即全分辨率，大图先快速预览再停顿细化，避免卡顿。
+            scheduleProgressiveProcess();
         }
     });
     connect(s, &QSlider::sliderPressed, this, [this, s]() {
@@ -828,6 +879,28 @@ QSlider* MainWindow::createSlider(QString title, int min, int max, int def, QVBo
         }
     });
     return s;
+}
+
+void MainWindow::releaseHeavyCaches() {
+    m_imageProcessor.clearCache();
+    m_edgeSharpener.clearCache();
+    m_cachedRenderOrigin = QImage();
+    m_cachedRenderOriginSourceKey = 0;
+    m_layers.clear();
+    m_previewLayers.clear();
+    m_previewComposite = QImage();
+}
+
+void MainWindow::scheduleProgressiveProcess(int refineDelayMs) {
+    if (m_isApplyingArgs) return;
+    refreshRegionUI();
+    if (m_origin.isNull()) {
+        if (!m_isApplyingArgs) syncArgsToJson();
+        return;
+    }
+
+    processedOrigin = m_origin;
+    m_progressiveRenderController.scheduleProgressiveUpdate(m_origin.size(), refineDelayMs);
 }
 
 void MainWindow::updateProcess() {
@@ -874,6 +947,9 @@ void MainWindow::renderAtSize(const QSize& targetSize, quint64 generation, bool 
 
     // 预览只缩放临时输入和灯条副本，原图坐标与工程数据始终保持不变。
     const QImage renderOrigin = renderOriginForSize(targetSize);
+    if (renderOrigin.isNull()) {
+        return;
+    }
     const QVector<LEDStrip> renderLedStrips = ProgressiveRendering::scaleLedStrips(
         m_ledStrips,
         m_origin.size(),
@@ -927,6 +1003,11 @@ void MainWindow::renderAtSize(const QSize& targetSize, quint64 generation, bool 
     regionContext.parameters.insert(0, globals);
     if (regional) {
         regionContext.owners = m_regions.owners(renderOrigin.size());
+        const qint64 expectedOwners = static_cast<qint64>(renderOrigin.width()) * renderOrigin.height();
+        if (static_cast<qint64>(regionContext.owners.size()) < expectedOwners) {
+            qWarning() << "renderAtSize aborted: failed to allocate region owner map for" << renderOrigin.size();
+            return;
+        }
         regionContext.revision = m_regions.revision;
         for (const Regions::Region& region : m_regions.items)
             regionContext.parameters.insert(region.id, Regions::effective(globals, region));
@@ -957,49 +1038,63 @@ void MainWindow::renderAtSize(const QSize& targetSize, quint64 generation, bool 
         regional ? &regionContext : nullptr
     );
 
+    if (imgComp.isNull() || imgCopper.isNull() || imgMask.isNull() || imgSilk.isNull() || imgBottom.isNull()) {
+        qWarning() << "renderAtSize skipped due to image allocation failure for" << renderOrigin.size();
+        return;
+    }
+
     if (check_edgeEnable && check_edgeEnable->isChecked()) {
         QMap<QPair<int, int>, QSet<quint32>> groups;
         for (auto it = regionContext.parameters.constBegin(); it != regionContext.parameters.constEnd(); ++it)
             groups[qMakePair(it.value()[Regions::EdgeMin], it.value()[Regions::EdgeMax])].insert(it.key());
+        const qint64 ownerCount = static_cast<qint64>(renderOrigin.width()) * renderOrigin.height();
+        const quint32* ownerData = (regional && static_cast<qint64>(regionContext.owners.size()) >= ownerCount)
+            ? regionContext.owners.constData()
+            : nullptr;
+        const int ownerWidth = renderOrigin.width();
         // 完整图像上下文计算边缘，仅限制写入归属，避免区域边界产生假轮廓。
         for (auto group = groups.constBegin(); group != groups.constEnd(); ++group) {
             const QImage edgeMask = m_edgeSharpener.buildEdgeMaskForImage(renderOrigin, edgeMode,
                 group.key().first, group.key().second, m_edgePrefilterEnabled, m_edgePrefilterKernelSize, m_edgePrefilterSigma);
+            if (edgeMask.isNull()) continue;
+            const bool singleOwner = (group.value().size() == 1);
+            const quint32 onlyOwner = singleOwner ? *group.value().constBegin() : 0;
             auto belongs = [&](int x, int y) {
-                return !regional || group.value().contains(regionContext.owners[y * renderOrigin.width() + x]);
+                if (!ownerData) return true;
+                const quint32 owner = ownerData[static_cast<qint64>(y) * ownerWidth + x];
+                return singleOwner ? (owner == onlyOwner) : group.value().contains(owner);
             };
-            int w = qMin(edgeMask.width(), imgCopper.width());
-            int h = qMin(edgeMask.height(), imgCopper.height());
-            const QColor silkColor = m_imageProcessor.getSilkColor(maskColorName);
+            const int w = qMin(edgeMask.width(), imgCopper.width());
+            const int h = qMin(edgeMask.height(), imgCopper.height());
+            const QRgb silkRgb = m_imageProcessor.getSilkColor(maskColorName).rgb();
 
             if (useMetalEdge) {
-                // 将边缘反映或作为预览遮罩颜色覆盖（若未选择裸露铜则用浅色阻焊预览）
-                QRgb metalRgb = metalEdgeColor.rgb();
-                QColor maskColor = m_imageProcessor.getSolderMaskColor(maskColorName);
-                QRgb previewMaskLight = maskColor.lighter(135).rgb();
+                const bool exposeMetal = (check_exposeMetalEdge && check_exposeMetalEdge->isChecked());
+                const QRgb metalRgb = metalEdgeColor.rgb();
+                const QColor maskColor = m_imageProcessor.getSolderMaskColor(maskColorName);
+                const QRgb previewMaskLight = maskColor.lighter(135).rgb();
                 auto blendRgb = [](QRgb base, QRgb top, int topWeight255) -> QRgb {
-                    int baseWeight255 = 255 - topWeight255;
+                    const int baseWeight255 = 255 - topWeight255;
                     return qRgb(
                         (qRed(base) * baseWeight255 + qRed(top) * topWeight255) / 255,
                         (qGreen(base) * baseWeight255 + qGreen(top) * topWeight255) / 255,
                         (qBlue(base) * baseWeight255 + qBlue(top) * topWeight255) / 255);
                 };
                 for (int y = 0; y < h; ++y) {
-                    const uchar* em = (const uchar*)edgeMask.constScanLine(y);
-                    QRgb *lineCopper = (QRgb*)imgCopper.scanLine(y);
-                    QRgb *lineMask = (QRgb*)imgMask.scanLine(y);
-                    QRgb *lineSilk = (QRgb*)imgSilk.scanLine(y);
-                    QRgb *lineComp = (QRgb*)imgComp.scanLine(y);
+                    const uchar* em = edgeMask.constScanLine(y);
+                    uchar* lineCopper = imgCopper.scanLine(y);
+                    uchar* lineMask = exposeMetal ? imgMask.scanLine(y) : nullptr;
+                    uchar* lineSilk = exposeMetal ? imgSilk.scanLine(y) : nullptr;
+                    QRgb* lineComp = reinterpret_cast<QRgb*>(imgComp.scanLine(y));
                     for (int x = 0; x < w; ++x) {
                         if (em[x] > 0 && belongs(x, y)) {
                             // 金属勾线始终要反映到铜层
-                            lineCopper[x] = 0xFFFFFFFF;
+                            lineCopper[x] = 255;
 
                             // 仅在“裸露金属勾线”被选中时改变阻焊/丝印
-                            if (check_exposeMetalEdge && check_exposeMetalEdge->isChecked()) {
-                                lineSilk[x] = 0xFF000000; // 移除该位置的丝印
-                                lineMask[x] = 0xFFFFFFFF; // 阻焊开窗以露出铜
-                                // 露铜预览使用金属颜色
+                            if (exposeMetal) {
+                                lineSilk[x] = 0;   // 移除该位置的丝印
+                                lineMask[x] = 255; // 阻焊开窗以露出铜
                                 lineComp[x] = metalRgb;
                             } else {
                                 // 未露铜：沿用“敷铜层较深”相同的浅色阻焊混合方式
@@ -1010,16 +1105,16 @@ void MainWindow::renderAtSize(const QSize& targetSize, quint64 generation, bool 
                 }
             } else {
                 // 将边缘作为丝印覆盖到 imgSilk 和 imgComp（避免被判为金属）
-                int w2 = qMin(edgeMask.width(), imgSilk.width());
-                int h2 = qMin(edgeMask.height(), imgSilk.height());
+                const int w2 = qMin(edgeMask.width(), imgSilk.width());
+                const int h2 = qMin(edgeMask.height(), imgSilk.height());
                 for (int y = 0; y < h2; ++y) {
-                    const uchar* em = (const uchar*)edgeMask.constScanLine(y);
-                    QRgb *lineSilk = (QRgb*)imgSilk.scanLine(y);
-                    QRgb *lineComp = (QRgb*)imgComp.scanLine(y);
+                    const uchar* em = edgeMask.constScanLine(y);
+                    uchar* lineSilk = imgSilk.scanLine(y);
+                    QRgb* lineComp = reinterpret_cast<QRgb*>(imgComp.scanLine(y));
                     for (int x = 0; x < w2; ++x) {
                         if (em[x] > 0 && belongs(x, y)) {
-                            lineSilk[x] = 0xFFFFFFFF;
-                            lineComp[x] = silkColor.rgb();
+                            lineSilk[x] = 255;
+                            lineComp[x] = silkRgb;
                         }
                     }
                 }
@@ -1031,13 +1126,6 @@ void MainWindow::renderAtSize(const QSize& targetSize, quint64 generation, bool 
     QMap<QString, QImage> renderedLayers;
     m_layerGenerator.generateLayers(imgCopper, imgMask, imgSilk, imgBottom, renderedLayers);
 
-    /*
-    // 更新 UI 显示
-    auto setScaled = [this](QLabel* label, const QImage& img) {
-        if (img.isNull() || label->size().isEmpty()) return;
-        label->setPixmap(QPixmap::fromImage(img).scaled(label->size(), Qt::KeepAspectRatio, Qt::SmoothTransformation));
-    };
-    */
     // 叠加灯光与范围（如果启用），并在渲染时尊重敷铜与底层透光遮挡规则
     if (showOverlay) {
         m_ledLayoutEngine.renderCompositeWithLEDs(
@@ -1054,10 +1142,7 @@ void MainWindow::renderAtSize(const QSize& targetSize, quint64 generation, bool 
     m_previewComposite = imgComp;
     m_previewLayers = renderedLayers;
     updateCompositePreview(m_previewComposite);
-    updateLayerPreview(l_copper, m_previewLayers["Top_Copper"], m_layerPreviewStates[l_copper]);
-    updateLayerPreview(l_mask, m_previewLayers["Top_Mask"], m_layerPreviewStates[l_mask]);
-    updateLayerPreview(l_silk, m_previewLayers["Top_Silk"], m_layerPreviewStates[l_silk]);
-    updateLayerPreview(l_bottom, m_previewLayers["Bottom_Mask"], m_layerPreviewStates[l_bottom]);
+    updateVisibleLayerPreviews();
 
     if (authoritative && renderOrigin.size() == m_origin.size()) {
         // 只在完整阶段更新导出层和参数文件，避免保存到过渡帧或频繁写磁盘。
@@ -1081,19 +1166,51 @@ void MainWindow::clampPreviewPan(QLabel* label, const QImage& img, PreviewState&
     state.pan.setY(qBound(-maxPanY, state.pan.y(), maxPanY));
 }
 
+static void drawVisibleImageRegion(QPainter& painter, const QRectF& targetRect, const QSize& viewportSize, const QImage& img) {
+    if (img.isNull() || targetRect.isEmpty() || viewportSize.isEmpty()) return;
+    const QRectF viewRect(0.0, 0.0, viewportSize.width(), viewportSize.height());
+    const QRectF visDst = targetRect.intersected(viewRect);
+    if (visDst.isEmpty()) return;
+
+    const double sx = static_cast<double>(img.width()) / targetRect.width();
+    const double sy = static_cast<double>(img.height()) / targetRect.height();
+    const QRectF visSrc(
+        (visDst.left() - targetRect.left()) * sx,
+        (visDst.top() - targetRect.top()) * sy,
+        visDst.width() * sx,
+        visDst.height() * sy);
+    painter.drawImage(visDst, img, visSrc);
+}
+
+void MainWindow::updateVisibleLayerPreviews() {
+    if (l_copper && l_copper->isVisible() && m_previewLayers.contains("Top_Copper")) {
+        updateLayerPreview(l_copper, m_previewLayers["Top_Copper"], m_layerPreviewStates[l_copper]);
+    }
+    if (l_mask && l_mask->isVisible() && m_previewLayers.contains("Top_Mask")) {
+        updateLayerPreview(l_mask, m_previewLayers["Top_Mask"], m_layerPreviewStates[l_mask]);
+    }
+    if (l_silk && l_silk->isVisible() && m_previewLayers.contains("Top_Silk")) {
+        updateLayerPreview(l_silk, m_previewLayers["Top_Silk"], m_layerPreviewStates[l_silk]);
+    }
+    if (l_bottom && l_bottom->isVisible() && m_previewLayers.contains("Bottom_Mask")) {
+        updateLayerPreview(l_bottom, m_previewLayers["Bottom_Mask"], m_layerPreviewStates[l_bottom]);
+    }
+}
+
 void MainWindow::updateLayerPreview(QLabel* label, const QImage& img, PreviewState& state) {
-    if (!label || img.isNull() || label->size().isEmpty()) return;
+    if (!label || !label->isVisible() || img.isNull() || label->size().isEmpty()) return;
 
     clampPreviewPan(label, img, state);
     const QSize labelSize = label->size();
     const QRectF targetRect = calcPreviewRect(labelSize, img.size(), state.zoom, state.pan);
 
     QPixmap canvas(labelSize);
+    if (canvas.isNull()) return;
     canvas.fill(QColor(26, 26, 26));
 
     QPainter painter(&canvas);
     painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
-    painter.drawImage(targetRect, img);
+    drawVisibleImageRegion(painter, targetRect, labelSize, img);
     paintRegionOverlay(painter, targetRect);
     painter.end();
 
@@ -1125,11 +1242,12 @@ void MainWindow::updateCompositePreview(const QImage& img) {
     const QRectF targetRect = calcPreviewRect(labelSize, img.size(), m_previewZoom, m_previewPan);
 
     QPixmap canvas(labelSize);
+    if (canvas.isNull()) return;
     canvas.fill(QColor(26, 26, 26));
 
     QPainter painter(&canvas);
     painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
-    painter.drawImage(targetRect, img);
+    drawVisibleImageRegion(painter, targetRect, labelSize, img);
     paintRegionOverlay(painter, targetRect);
     painter.end();
 
@@ -1187,38 +1305,72 @@ void MainWindow::openFilterPreprocessDialog() {
     enableCheck->setChecked(m_edgePrefilterEnabled);
     layout->addWidget(enableCheck);
 
-    QLabel *kernelLabel = new QLabel;
+    auto normalizeOddKernel = [](int v) {
+        int snapped = qBound(3, v, 7);
+        if ((snapped % 2) == 0) {
+            snapped = (snapped >= 5) ? (snapped + 1) : (snapped - 1);
+        }
+        return qBound(3, snapped, 7);
+    };
+
     QSlider *kernelSlider = new QSlider(Qt::Horizontal);
     kernelSlider->setRange(3, 7);
     kernelSlider->setSingleStep(2);
     kernelSlider->setPageStep(2);
     kernelSlider->setTickInterval(2);
     kernelSlider->setTickPosition(QSlider::TicksBelow);
-    kernelSlider->setValue(m_edgePrefilterKernelSize);
-    layout->addWidget(kernelLabel);
-    layout->addWidget(kernelSlider);
+    kernelSlider->setValue(normalizeOddKernel(m_edgePrefilterKernelSize));
 
-    auto updateKernelLabel = [kernelLabel](int v) {
-        kernelLabel->setText(QString("高斯模糊矩阵大小: %1").arg(v));
-    };
+    ParameterControlBinder::Options opts;
+    opts.step = 2;
+    opts.inDialog = true;
+    opts.normalize = normalizeOddKernel;
+    ParameterControlBinder *kernelBinder = ParameterControlBinder::attach(
+        QStringLiteral("高斯模糊矩阵大小 (3/5/7)"), kernelSlider, layout, opts);
 
-    auto snapOddKernel = [kernelSlider, updateKernelLabel](int v) {
-        int snapped = v;
-        if ((snapped % 2) == 0) {
-            snapped = (snapped >= 5) ? (snapped + 1) : (snapped - 1);
-        }
-        snapped = qBound(3, snapped, 7);
+    connect(kernelSlider, &QSlider::valueChanged, &dlg, [kernelSlider, normalizeOddKernel](int v) {
+        const int snapped = normalizeOddKernel(v);
         if (snapped != v) {
             QSignalBlocker blocker(kernelSlider);
             kernelSlider->setValue(snapped);
         }
-        updateKernelLabel(snapped);
-    };
+        ParameterControlBinder::syncFromSlider(kernelSlider);
+    });
 
-    connect(kernelSlider, &QSlider::valueChanged, &dlg, snapOddKernel);
-    connect(enableCheck, &QCheckBox::toggled, kernelSlider, &QWidget::setEnabled);
-    kernelSlider->setEnabled(enableCheck->isChecked());
-    updateKernelLabel(kernelSlider->value());
+    QHBoxLayout *sigmaLay = new QHBoxLayout;
+    QLabel *sigmaLabel = new QLabel(QStringLiteral("高斯标准差 (sigma):"));
+    QToolButton *sigmaMinus = new QToolButton;
+    sigmaMinus->setText(QStringLiteral("-"));
+    sigmaMinus->setFixedSize(24, 24);
+    sigmaMinus->setFocusPolicy(Qt::NoFocus);
+    QDoubleSpinBox *sigmaSpin = new QDoubleSpinBox;
+    sigmaSpin->setButtonSymbols(QAbstractSpinBox::NoButtons);
+    sigmaSpin->setAlignment(Qt::AlignCenter);
+    sigmaSpin->setRange(0.1, 10.0);
+    sigmaSpin->setDecimals(2);
+    sigmaSpin->setSingleStep(0.1);
+    sigmaSpin->setValue(qBound(0.1, m_edgePrefilterSigma, 10.0));
+    QToolButton *sigmaPlus = new QToolButton;
+    sigmaPlus->setText(QStringLiteral("+"));
+    sigmaPlus->setFixedSize(24, 24);
+    sigmaPlus->setFocusPolicy(Qt::NoFocus);
+    connect(sigmaMinus, &QToolButton::clicked, sigmaSpin, &QDoubleSpinBox::stepDown);
+    connect(sigmaPlus, &QToolButton::clicked, sigmaSpin, &QDoubleSpinBox::stepUp);
+    sigmaLay->addWidget(sigmaLabel, 1);
+    sigmaLay->addWidget(sigmaMinus);
+    sigmaLay->addWidget(sigmaSpin);
+    sigmaLay->addWidget(sigmaPlus);
+    layout->addLayout(sigmaLay);
+
+    auto syncEnabled = [kernelSlider, sigmaLabel, sigmaMinus, sigmaSpin, sigmaPlus](bool enabled) {
+        kernelSlider->setEnabled(enabled);
+        sigmaLabel->setEnabled(enabled);
+        sigmaMinus->setEnabled(enabled);
+        sigmaSpin->setEnabled(enabled);
+        sigmaPlus->setEnabled(enabled);
+    };
+    connect(enableCheck, &QCheckBox::toggled, &dlg, syncEnabled);
+    syncEnabled(enableCheck->isChecked());
 
     QDialogButtonBox *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
     layout->addWidget(buttons);
@@ -1226,9 +1378,12 @@ void MainWindow::openFilterPreprocessDialog() {
     connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
 
     if (dlg.exec() == QDialog::Accepted) {
+        if (kernelBinder && kernelBinder->spinBox()) kernelBinder->spinBox()->interpretText();
+        sigmaSpin->interpretText();
         m_edgePrefilterEnabled = enableCheck->isChecked();
-        m_edgePrefilterKernelSize = kernelSlider->value();
-        updateProcess();
+        m_edgePrefilterKernelSize = normalizeOddKernel(kernelSlider->value());
+        m_edgePrefilterSigma = qBound(0.1, sigmaSpin->value(), 10.0);
+        scheduleProgressiveProcess(0);
     }
 }
 
@@ -1244,24 +1399,65 @@ void MainWindow::openDouglasPeuckerDialog() {
 
     QHBoxLayout *tolLay = new QHBoxLayout;
     QLabel *tolLabel = new QLabel("抽稀容忍度 (epsilon):");
+    QToolButton *tolMinus = new QToolButton;
+    tolMinus->setText(QStringLiteral("-"));
+    tolMinus->setFixedSize(24, 24);
+    tolMinus->setFocusPolicy(Qt::NoFocus);
     QDoubleSpinBox *tolSpin = new QDoubleSpinBox;
+    tolSpin->setButtonSymbols(QAbstractSpinBox::NoButtons);
+    tolSpin->setAlignment(Qt::AlignCenter);
     tolSpin->setRange(0.0, 1000.0);
     tolSpin->setDecimals(3);
     tolSpin->setSingleStep(0.1);
     tolSpin->setValue(m_dpTolerance);
-    tolLay->addWidget(tolLabel);
+    QToolButton *tolPlus = new QToolButton;
+    tolPlus->setText(QStringLiteral("+"));
+    tolPlus->setFixedSize(24, 24);
+    tolPlus->setFocusPolicy(Qt::NoFocus);
+    connect(tolMinus, &QToolButton::clicked, tolSpin, &QDoubleSpinBox::stepDown);
+    connect(tolPlus, &QToolButton::clicked, tolSpin, &QDoubleSpinBox::stepUp);
+    tolLay->addWidget(tolLabel, 1);
+    tolLay->addWidget(tolMinus);
     tolLay->addWidget(tolSpin);
+    tolLay->addWidget(tolPlus);
     layout->addLayout(tolLay);
 
     QHBoxLayout *widthLay = new QHBoxLayout;
     QLabel *wLabel = new QLabel("抽稀后重绘线宽 (像素):");
+    QToolButton *wMinus = new QToolButton;
+    wMinus->setText(QStringLiteral("-"));
+    wMinus->setFixedSize(24, 24);
+    wMinus->setFocusPolicy(Qt::NoFocus);
     QSpinBox *wSpin = new QSpinBox;
+    wSpin->setButtonSymbols(QAbstractSpinBox::NoButtons);
+    wSpin->setAlignment(Qt::AlignCenter);
     wSpin->setRange(1, 50);
     wSpin->setSingleStep(1);
     wSpin->setValue(m_dpLineWidth);
-    widthLay->addWidget(wLabel);
+    QToolButton *wPlus = new QToolButton;
+    wPlus->setText(QStringLiteral("+"));
+    wPlus->setFixedSize(24, 24);
+    wPlus->setFocusPolicy(Qt::NoFocus);
+    connect(wMinus, &QToolButton::clicked, wSpin, &QSpinBox::stepDown);
+    connect(wPlus, &QToolButton::clicked, wSpin, &QSpinBox::stepUp);
+    widthLay->addWidget(wLabel, 1);
+    widthLay->addWidget(wMinus);
     widthLay->addWidget(wSpin);
+    widthLay->addWidget(wPlus);
     layout->addLayout(widthLay);
+
+    auto syncEnabled = [tolLabel, tolMinus, tolSpin, tolPlus, wLabel, wMinus, wSpin, wPlus](bool enabled) {
+        tolLabel->setEnabled(enabled);
+        tolMinus->setEnabled(enabled);
+        tolSpin->setEnabled(enabled);
+        tolPlus->setEnabled(enabled);
+        wLabel->setEnabled(enabled);
+        wMinus->setEnabled(enabled);
+        wSpin->setEnabled(enabled);
+        wPlus->setEnabled(enabled);
+    };
+    connect(enableCheck, &QCheckBox::toggled, &dlg, syncEnabled);
+    syncEnabled(enableCheck->isChecked());
 
     QDialogButtonBox *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
     layout->addWidget(buttons);
@@ -1269,12 +1465,12 @@ void MainWindow::openDouglasPeuckerDialog() {
     connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
 
     if (dlg.exec() == QDialog::Accepted) {
+        tolSpin->interpretText();
+        wSpin->interpretText();
         m_dpEnabled = enableCheck->isChecked();
-        m_dpTolerance = tolSpin->value();
-        if (m_dpTolerance < 0.0) m_dpTolerance = 0.0;
-        m_dpLineWidth = wSpin->value();
-        if (m_dpLineWidth < 1) m_dpLineWidth = 1;
-        updateProcess();
+        m_dpTolerance = qMax(0.0, tolSpin->value());
+        m_dpLineWidth = qMax(1, wSpin->value());
+        scheduleProgressiveProcess(0);
     }
 }
 
@@ -1351,7 +1547,19 @@ bool MainWindow::eventFilter(QObject *obj, QEvent *event) {
         m_controlWidthQueued = true;
         QTimer::singleShot(0, this, [this]() { m_controlWidthQueued = false; updateControlWidth(); });
     }
-    if (obj == this && event->type() == QEvent::WindowDeactivate) cancelRegionGesture();
+    if (obj == this && event->type() == QEvent::WindowDeactivate) {
+        cancelRegionGesture();
+        if (m_isPanningPreview) {
+            m_isPanningPreview = false;
+            if (l_composite) l_composite->unsetCursor();
+        }
+        for (auto it = m_layerPreviewStates.begin(); it != m_layerPreviewStates.end(); ++it) {
+            if (it.value().isPanning) {
+                it.value().isPanning = false;
+                if (it.key()) it.key()->unsetCursor();
+            }
+        }
+    }
     if (QLabel* label = qobject_cast<QLabel*>(obj)) {
         if ((label == l_composite || m_layerPreviewKeys.contains(label)) && handleRegionEvent(label, event)) return true;
     }
@@ -1372,7 +1580,10 @@ bool MainWindow::eventFilter(QObject *obj, QEvent *event) {
                         cb->toggle();
                     } else {
                         QWidget *content = m_collapsibleGroups.value(gb, nullptr);
-                        if (content) toggleContent(content, content->isHidden());
+                        if (content) {
+                            const bool currentlyExpanded = m_collapseTargets.value(content, !content->isHidden());
+                            toggleContent(content, !currentlyExpanded);
+                        }
                     }
                     return true;
                 }
@@ -1523,33 +1734,15 @@ bool MainWindow::loadImageFromPath(const QString& filePath, bool alreadyInTemp) 
     // 根据二进制头判断真实格式，防止因错误后缀引起的误导
     QString actualExt = detectImageExtensionFromContent(filePath);
     QString providedExt = QFileInfo(filePath).suffix().toLower();
-    if (!actualExt.isEmpty() && !providedExt.isEmpty() && actualExt != providedExt) {
+    if (!alreadyInTemp && !actualExt.isEmpty() && !providedExt.isEmpty() && actualExt != providedExt) {
         QMessageBox::warning(this, "Warning",
             QString("[Warning] 此图片格式应为.%1而非.%2\n本程序兼容，但请修改").arg(actualExt).arg(providedExt));
     }
 
     initTempWorkspace();
 
-    QString sourcePath = filePath;
-    if (!alreadyInTemp) {
-        QString ext = actualExt.isEmpty() ? providedExt : actualExt;
-        if (ext.isEmpty()) ext = QStringLiteral("png");
-
-        const QString tempImageTarget = QDir(m_tempDirPath).filePath(QString("source.%1").arg(ext));
-        cleanupTempImages(tempImageTarget);
-
-        if (QFile::exists(tempImageTarget)) QFile::remove(tempImageTarget);
-        if (!QFile::copy(filePath, tempImageTarget)) {
-            QMessageBox::warning(this, "加载失败", "复制图片到 temp 目录失败。 ");
-            return false;
-        }
-        sourcePath = tempImageTarget;
-    } else {
-        cleanupTempImages(sourcePath);
-    }
-
-    // 先读取尺寸做预判，避免一次性解码过大图片导致卡死/闪退
-    QImageReader reader(sourcePath);
+    // 先直接从源文件校验并解码，解码成功后再替换工作区临时源图，避免加载失败破坏当前工程
+    QImageReader reader(filePath);
     reader.setAutoTransform(true);
 
     if (!reader.canRead()) {
@@ -1559,58 +1752,127 @@ bool MainWindow::loadImageFromPath(const QString& filePath, bool alreadyInTemp) 
             reader.setFormat(fmt);
         }
         if (!reader.canRead()) {
-            QMessageBox::warning(this, "加载失败", QString("无法读取图片文件：%1").arg(reader.errorString()));
+            if (!alreadyInTemp) {
+                QMessageBox::warning(this, "加载失败", QString("无法读取图片文件：%1").arg(reader.errorString()));
+            }
             return false;
         }
     }
 
+    const qint64 maxPixels = getMaxImportPixels();
+    bool notifiedDownscale = false;
     const QSize srcSize = reader.size();
     if (srcSize.isValid() && !srcSize.isEmpty()) {
-        const qint64 maxPixels = getMaxImportPixels();
         const qint64 srcPixels = static_cast<qint64>(srcSize.width()) * static_cast<qint64>(srcSize.height());
         if (srcPixels >= maxPixels) {
-            QSize targetSize = scaleDownToPixelLimit(srcSize, maxPixels);
+            const QSize targetSize = scaleDownToPixelLimit(srcSize, maxPixels);
             if (targetSize.isValid() && !targetSize.isEmpty() && targetSize != srcSize) {
                 reader.setScaledSize(targetSize);
-                QMessageBox::information(
-                    this,
-                    "提示",
-                    QString("图片像素数过大（%1 x %2 = %3），已自动按比例缩放到低于 %4 像素后导入。\n如需完整分辨率，请先在外部软件缩小图片。")
-                        .arg(srcSize.width())
-                        .arg(srcSize.height())
-                        .arg(srcPixels)
-                        .arg(maxPixels));
+                notifiedDownscale = true;
             }
         }
     }
 
+    // 释放可重建的重型中间缓存（保留当前 m_origin 以防新图解码失败），降低高像素解码峰值内存
+    releaseHeavyCaches();
+
     QImage loaded = reader.read();
     if (loaded.isNull()) {
-        QMessageBox::warning(this, "加载失败", QString("无法读取图片文件：%1").arg(reader.errorString()));
+        if (!alreadyInTemp) {
+            QMessageBox::warning(this, "加载失败", QString("无法读取图片文件：%1").arg(reader.errorString()));
+        }
+        if (!m_origin.isNull()) scheduleProgressiveProcess(0);
         return false;
     }
 
+    // 二次像素上限兜底：处理未提供头部尺寸或插件忽略 setScaledSize 的格式
+    const QSize decodedSize = loaded.size();
+    const qint64 decodedPixels = static_cast<qint64>(decodedSize.width()) * static_cast<qint64>(decodedSize.height());
+    if (decodedPixels >= maxPixels) {
+        const QSize targetSize = scaleDownToPixelLimit(decodedSize, maxPixels);
+        if (targetSize.isValid() && !targetSize.isEmpty() && targetSize != decodedSize) {
+            QImage scaled = loaded.scaled(targetSize, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+            if (scaled.isNull()) {
+                if (!alreadyInTemp) {
+                    QMessageBox::warning(this, "加载失败", "图片尺寸过大，缩放时内存不足。");
+                }
+                if (!m_origin.isNull()) scheduleProgressiveProcess(0);
+                return false;
+            }
+            loaded = scaled;
+            notifiedDownscale = true;
+        }
+    }
+
+    QImage converted = (loaded.format() == QImage::Format_RGB32)
+        ? loaded
+        : loaded.convertToFormat(QImage::Format_RGB32);
+    loaded = QImage(); // 立即释放解码原缓冲
+    if (converted.isNull()) {
+        if (!alreadyInTemp) {
+            QMessageBox::warning(this, "加载失败", "内存不足，无法转换图片格式，请缩小图片分辨率后重试。");
+        }
+        if (!m_origin.isNull()) scheduleProgressiveProcess(0);
+        return false;
+    }
+
+    QString sourcePath = filePath;
+    if (!alreadyInTemp) {
+        QString ext = actualExt.isEmpty() ? providedExt : actualExt;
+        if (ext.isEmpty()) ext = QStringLiteral("png");
+        const QString stagedTarget = QDir(m_tempDirPath).filePath(
+            QString("source_%1.%2").arg(QUuid::createUuid().toString(QUuid::WithoutBraces), ext));
+        if (!QFile::copy(filePath, stagedTarget)) {
+            QMessageBox::warning(this, "加载失败", "复制图片到 temp 目录失败。 ");
+            if (!m_origin.isNull()) scheduleProgressiveProcess(0);
+            return false;
+        }
+        sourcePath = stagedTarget;
+    }
+
     cancelRegionGesture(); m_sliderBefore.reset(); m_historySlider.clear();
-    const bool preserveRegions = alreadyInTemp && loaded.size() == m_origin.size();
-    const bool changedRegionSize = alreadyInTemp && !preserveRegions && !m_regions.items.isEmpty();
-    if (preserveRegions) { m_regions.clearHistory(); ++m_regions.revision; }
-    else m_regions.clear(loaded.size());
-    m_origin = loaded.convertToFormat(QImage::Format_RGB32);
-    if (changedRegionSize) QMessageBox::information(this, QStringLiteral("区域已清空"), QStringLiteral("图片尺寸改变，已清空区域与局部调整。"));
-    // 源图更换后立即作废旧缩放缓存，避免残留上一张图的预览输入导致串图。
-    m_cachedRenderOrigin = QImage();
-    m_cachedRenderOriginSourceKey = 0;
+    const bool sameSizeReload = alreadyInTemp && converted.size() == m_origin.size();
+    const bool changedRegionSize = alreadyInTemp && !sameSizeReload && !m_regions.items.isEmpty();
+    if (sameSizeReload) { m_regions.clearHistory(); ++m_regions.revision; }
+    else m_regions.clear(converted.size());
+
+    m_origin = converted;
+    processedOrigin = m_origin;
+    m_fullResolutionGeneration = 0;
+
+    // 先提交新源图路径与时间戳并清理旧图，再弹出模态提示框，避免轮询定时器误删刚暂存的新源图
     m_tempImagePath = sourcePath;
+    cleanupTempImages(sourcePath);
     m_previewZoom = 1.0;
     m_previewPan = QPointF(0, 0);
     m_isPanningPreview = false;
+    m_isPlacing = false;
     btn_export->setEnabled(true);
     if (action_exportLayers) action_exportLayers->setEnabled(true);
     m_tempImageMTimeMs = fileStampMs(QFileInfo(m_tempImagePath));
     m_tempImageSize = QFileInfo(m_tempImagePath).size();
-    m_ledStrips.clear();
-    updateProcess();
+    m_tempReloadFailCount = 0;
+    if (!sameSizeReload) {
+        m_ledStrips.clear();
+    }
+    // 大图先立即呈现快速预览再自动渐进细化至全分辨率，避免导入瞬间界面卡死
+    scheduleProgressiveProcess(0);
     syncArgsToJson();
+
+    if (changedRegionSize) QMessageBox::information(this, QStringLiteral("区域已清空"), QStringLiteral("图片尺寸改变，已清空区域与局部调整。"));
+    if (notifiedDownscale && !alreadyInTemp) {
+        const QSize reportSize = (srcSize.isValid() && !srcSize.isEmpty()) ? srcSize : decodedSize;
+        const qint64 reportPixels = static_cast<qint64>(reportSize.width()) * static_cast<qint64>(reportSize.height());
+        QMessageBox::information(
+            this,
+            "提示",
+            QString("图片像素数过大（%1 x %2 = %3），已自动按比例缩放到 %4 x %5 后导入，以保证运行稳定流畅。\n如需自定义分辨率，请先在外部软件调整图片大小。")
+                .arg(reportSize.width())
+                .arg(reportSize.height())
+                .arg(reportPixels)
+                .arg(converted.width())
+                .arg(converted.height()));
+    }
     return true;
 }
 
@@ -1769,8 +2031,7 @@ void MainWindow::applyProjectArgs(const QJsonObject& root, const QVector<Regions
         const int clamped = qBound(s->minimum(), value, s->maximum());
         QSignalBlocker blocker(s);
         s->setValue(clamped);
-        if (QLabel* label = s->property("valueLabel").value<QLabel*>())
-            label->setText(label->text().section(':', 0, 0) + QString(": %1").arg(clamped));
+        ParameterControlBinder::syncFromSlider(s);
     };
     // setCheck intentionally emits the toggled() signal so UI detail panels update when loading projects
     auto setCheck = [](QCheckBox* c, bool checked) {
@@ -1806,10 +2067,17 @@ void MainWindow::applyProjectArgs(const QJsonObject& root, const QVector<Regions
     setSlider(s_ledRad, controls.value("ledRadius").toInt(s_ledRad ? s_ledRad->value() : 0));
     setSlider(s_ledIntensity, controls.value("ledIntensity").toInt(s_ledIntensity ? s_ledIntensity->value() : 0));
 
-    setCheck(check_bareSubstrateEnable, controls.value("bareSubstrateEnable").toBool(check_bareSubstrateEnable ? check_bareSubstrateEnable->isChecked() : false));
     const bool grayMode = controls.value("bareSubstrateGrayMode").toBool(radio_bareSubstrateGray ? radio_bareSubstrateGray->isChecked() : true);
     setRadio(radio_bareSubstrateGray, grayMode);
     setRadio(radio_bareSubstrateColor, !grayMode);
+    const bool bareEnabled = controls.value("bareSubstrateEnable").toBool(check_bareSubstrateEnable ? check_bareSubstrateEnable->isChecked() : false);
+    setCheck(check_bareSubstrateEnable, bareEnabled);
+    // 即使 check_bareSubstrateEnable 状态未变，单选模式切换后也必须同步滑块与输入框的可用状态
+    if (radio_bareSubstrateGray) radio_bareSubstrateGray->setEnabled(bareEnabled);
+    if (radio_bareSubstrateColor) radio_bareSubstrateColor->setEnabled(bareEnabled);
+    if (s_bareSubstrateGrayA) s_bareSubstrateGrayA->setEnabled(bareEnabled && grayMode);
+    if (s_bareSubstrateGrayB) s_bareSubstrateGrayB->setEnabled(bareEnabled && grayMode);
+    if (s_bareSubstrateColorSimilarity) s_bareSubstrateColorSimilarity->setEnabled(bareEnabled && !grayMode);
     setSlider(s_bareSubstrateGrayA, controls.value("bareSubstrateGrayA").toInt(s_bareSubstrateGrayA ? s_bareSubstrateGrayA->value() : 0));
     setSlider(s_bareSubstrateGrayB, controls.value("bareSubstrateGrayB").toInt(s_bareSubstrateGrayB ? s_bareSubstrateGrayB->value() : 0));
     setSlider(s_bareSubstrateColorSimilarity, controls.value("bareSubstrateColorSimilarity").toInt(s_bareSubstrateColorSimilarity ? s_bareSubstrateColorSimilarity->value() : 0));
@@ -1960,7 +2228,18 @@ bool MainWindow::importProjectFromBlg(const QString& blgPath) {
         }
         reader.setScaledSize(scaleDownToPixelLimit(rawSize, getMaxImportPixels()));
     }
-    QImage loaded = reader.read().convertToFormat(QImage::Format_RGB32);
+    QImage rawLoaded = reader.read();
+    if (rawLoaded.isNull()) return false;
+    if (qint64(rawLoaded.width()) * rawLoaded.height() >= getMaxImportPixels()) {
+        if (root.contains("regions")) {
+            QMessageBox::warning(this, QStringLiteral("导入失败"), QStringLiteral("含区域的工程超过像素上限，不能自动缩放。"));
+            return false;
+        }
+        rawLoaded = rawLoaded.scaled(scaleDownToPixelLimit(rawLoaded.size(), getMaxImportPixels()), Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+        if (rawLoaded.isNull()) return false;
+    }
+    QImage loaded = (rawLoaded.format() == QImage::Format_RGB32) ? rawLoaded : rawLoaded.convertToFormat(QImage::Format_RGB32);
+    rawLoaded = QImage();
     QVector<Regions::Region> regions;
     if (loaded.isNull() || !validateProjectArgs(root, loaded.size(), regions)) return false;
 
@@ -1972,7 +2251,8 @@ bool MainWindow::importProjectFromBlg(const QString& blgPath) {
     if (!file.open(QIODevice::WriteOnly) || file.write(QJsonDocument(applied).toJson()) < 0 || !file.commit()) {
         QFile::remove(target); return false;
     }
-    m_origin = loaded; m_cachedRenderOrigin = QImage(); m_cachedRenderOriginSourceKey = 0;
+    releaseHeavyCaches();
+    m_origin = loaded; processedOrigin = m_origin; m_fullResolutionGeneration = 0;
     m_tempImagePath = target; m_previewZoom = 1; m_previewPan = QPointF(); m_isPlacing = false; m_isPanningPreview = false;
     btn_export->setEnabled(true); if (action_exportLayers) action_exportLayers->setEnabled(true);
     applyProjectArgs(applied, regions);
@@ -1994,15 +2274,19 @@ void MainWindow::checkTempImageUpdated() {
     }
 
     if (stamp == m_tempImageMTimeMs && size == m_tempImageSize) return;
-
-    m_tempImageMTimeMs = stamp;
-    m_tempImageSize = size;
-
     if (m_isApplyingArgs) return;
 
     if (!loadImageFromPath(m_tempImagePath, true)) {
-        QMessageBox::warning(this, "提示", "检测到画图图片已变更，但重新载入失败。");
+        // 外部画图工具可能正在落盘，前几次静默等待下一次轮询重试
+        if (++m_tempReloadFailCount >= 3) {
+            m_tempImageMTimeMs = stamp;
+            m_tempImageSize = size;
+            m_tempReloadFailCount = 0;
+            QMessageBox::warning(this, "提示", "检测到画图图片已变更，但重新载入失败。");
+        }
+        return;
     }
+    m_tempReloadFailCount = 0;
 }
 
 void MainWindow::exportLayers() {
@@ -2063,30 +2347,7 @@ void MainWindow::resizeEvent(QResizeEvent *event) {
     }
 
     // 窗口尺寸变化只重绘当前可见阶段，不触发新的图像处理。
-    if (l_copper && m_previewLayers.contains("Top_Copper")) {
-        updateLayerPreview(
-            l_copper,
-            m_previewLayers["Top_Copper"],
-            m_layerPreviewStates[l_copper]);
-    }
-    if (l_mask && m_previewLayers.contains("Top_Mask")) {
-        updateLayerPreview(
-            l_mask,
-            m_previewLayers["Top_Mask"],
-            m_layerPreviewStates[l_mask]);
-    }
-    if (l_silk && m_previewLayers.contains("Top_Silk")) {
-        updateLayerPreview(
-            l_silk,
-            m_previewLayers["Top_Silk"],
-            m_layerPreviewStates[l_silk]);
-    }
-    if (l_bottom && m_previewLayers.contains("Bottom_Mask")) {
-        updateLayerPreview(
-            l_bottom,
-            m_previewLayers["Bottom_Mask"],
-            m_layerPreviewStates[l_bottom]);
-    }
+    updateVisibleLayerPreviews();
 }
 
 void MainWindow::openPaintEditor() {
